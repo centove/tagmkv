@@ -885,57 +885,75 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
     #
     # Save the tags.
-    # 
-    def save_file(self, file):
-        indexes = self.media_file_view.selectedIndexes()
-        for index in indexes:
-            mediafile = self.model.mediafiles[index.row()]
-            print (f"Save file {mediafile.file}")
-            print (mediafile.metadata['tags']['title'])
-            xml = mediafile.GenerateXML()
-            _, tmp_file = tempfile.mkstemp()
-            with open(tmp_file, 'w') as f:
-                f.write(str(xml))
-            try:
-                result = subprocess.run(['mkvpropedit', '--gui-mode', str(mediafile.file), '--tags', 
-                                        'global:' + str(tmp_file)], capture_output=True)
-            except subprocess.CalledProcessError as err:
-                print (f"ERROR: file tags not written {err}")
-            if result.returncode != 0:
-                print(result)
-            else:
-                print (f"File saved: {result.stdout}")
-            try:
-                reult =  subprocess.run(['mkvpropedit', '--gui-mode', str(mediafile.file), '--edit', 'info', '--set',
-                                     f"title={mediafile.metadata['tags']['title']}"], capture_output=True)
-            except subprocess.CalledProcessError as err:
-                print (f"ERROR: title not set. {err}")
-            if result.returncode != 0:
-                print (result)
-            else:
-                print (f"Title set: {result.stdout}")
-            mediafile.changes = False
+    #
+    def run_mkvpropedit(self, mediafile, args):
+        cmd = ['mkvpropedit', '--gui-mode', str(mediafile.file)] + args
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True)
+        except OSError as err:
+            return False, f"Could not run mkvpropedit: {err}"
+        if result.returncode != 0:
+            # --gui-mode prefixes messages with '#GUI#', drop it for display.
+            return False, (result.stdout + result.stderr).replace('#GUI#', '').strip()
+        return True, result.stdout.strip()
+
+    def write_tags(self, mediafile):
+        '''
+        Write the global tags and the segment title to the file. Returns True on success; on failure the file keeps
+        its unsaved state and the user is shown the mkvpropedit output.
+        '''
+        print (f"Save file {mediafile.file}")
+        xml = mediafile.GenerateXML()
+        fd, tmp_file = tempfile.mkstemp(suffix='.xml')
+        try:
+            # GenerateXML returns bytes, write them as-is so mkvpropedit gets the exact XML.
+            with os.fdopen(fd, 'wb') as f:
+                f.write(xml)
+            ok, output = self.run_mkvpropedit(mediafile, ['--tags', 'global:' + tmp_file])
+            if ok:
+                print (f"Tags written: {output}")
+                ok, output = self.run_mkvpropedit(mediafile, ['--edit', 'info', '--set',
+                                                              f"title={mediafile.metadata['tags']['title']}"])
+                if ok:
+                    print (f"Title set: {output}")
+        finally:
             os.remove(tmp_file)
+        if not ok:
+            print (f"ERROR: {mediafile.file} not saved: {output}")
+            QMessageBox.warning(self, "Save failed",
+                                f"Tags for {os.path.basename(mediafile.file)} were not saved.\n\n{output}",
+                                QMessageBox.Ok)
+            return False
+        mediafile.changes = False
+        self.model.layoutChanged.emit()
+        return True
+
+    def save_file(self):
+        for index in self.media_file_view.selectedIndexes():
+            self.write_tags(self.model.mediafiles[index.row()])
+
     #
     # Close the currently selected file
     #
     def close_file(self):
         indexes = self.media_file_view.selectedIndexes()
-        self.media_file_view.clearSelection()
+        to_close = []
         for index in indexes:
             file  = self.model.mediafiles[index.row()]
             if file.changes:
                 button = QMessageBox.warning(self, "Unsaved Tags!", f"{os.path.basename(file.file)} has unsaved changes to the tags save them?", 
                                           QMessageBox.Discard | QMessageBox.Save, defaultButton=QMessageBox.Discard)
-                if button == QMessageBox.Discard:
-                    del self.model.mediafiles[index.row()]
-                else:
-                    self.save_file(file)
-                    del self.model.mediafiles[index.row()]
-            else:
-                del self.model.mediafiles[index.row()]
-            self.clear_metadata_display()
-        # nothing selected.
+                # Keep the file open if the save failed so the changes are not lost.
+                if button == QMessageBox.Save and not self.write_tags(file):
+                    continue
+            to_close.append(file)
+        if not to_close:
+            return
+        self.media_file_view.clearSelection()
+        for file in to_close:
+            self.model.mediafiles.remove(file)
+        self.model.layoutChanged.emit()
+        self.clear_metadata_display()
 
     def open_file(self, files, progress_callback):
         file_count = len(files)
