@@ -104,29 +104,36 @@ class Worker(QRunnable):
             self.signals.finished.emit()  # Done
 
 #
-# class to handle the XML properties for tagging
+# Matroska tag levels (TargetTypeValue) used for video, see https://matroska.org/technical/tagging.html
 #
-class Property():
-    def __init__(self, name, value):
-        self.name = name
-        self.value = value
-        self.child = None
+TARGET_COLLECTION = 70  # The TV show
+TARGET_SEASON = 60      # A season of the show
+TARGET_ITEM = 50        # The movie or the episode
 
-    def setChild(self, name, value):
-        self.child = Property(name, value)
-        return 0
+# Official crew tags we read from and write to the file.
+CREW_TAGS = ['DIRECTOR', 'ASSISTANT_DIRECTOR', 'DIRECTOR_OF_PHOTOGRAPHY', 'WRITTEN_BY', 'SCREENPLAY_BY',
+             'PRODUCER', 'COPRODUCER', 'EXECUTIVE_PRODUCER', 'EDITED_BY', 'COMPOSER', 'ART_DIRECTOR',
+             'PRODUCTION_DESIGNER', 'COSTUME_DESIGNER', 'CHOREOGRAPHER', 'SOUND_ENGINEER', 'PRODUCTION_STUDIO',
+             'DISTRIBUTED_BY']
+# Names older versions of tagmkv wrote, mapped to the name we use now.
+LEGACY_CREW_TAGS = {'WRITEN_BY': 'WRITTEN_BY', 'ART_DIRECTION': 'ART_DIRECTOR',
+                    'ORIGINAL_MUSIC_COMPOSER': 'COMPOSER', 'CASTING': '_CASTING'}
+# Tags at the movie/episode level that are not crew.
+NON_CREW_ITEM_TAGS = ['TITLE', 'SUBTITLE', 'PART_NUMBER', 'TOTAL_PARTS', 'DESCRIPTION', 'SUMMARY', 'SYNOPSIS',
+                      'DATE_RELEASED', 'GENRE', 'TMDB', 'IMDB', 'TVDB', 'CONTENT_TYPE', 'ACTOR', 'SHOW', 'SEASON',
+                      'EPISODE', 'MEDIA_TYPE', '_MEDIA_TYPE']
 
-    def getChild(self):
-        return self.child
 
-    def __repr__(self):
-        return f"Property({self.name, self.value})"
+#
+# Turn a crew job name into a tag name. Unofficial tags start with '_' and, like all tag names, may only use the
+# characters A-Z, 0-9 and '_'.
+#
+def crew_tag_name(job):
+    name = re.sub(r'[^A-Z0-9]+', '_', job.upper()).strip('_')
+    if name in CREW_TAGS:
+        return name
+    return '_' + name
 
-    def __hash__(self):
-        return hash(self.name + str(self.value))
-
-    def __eq__(self, other):
-        return self.__hash__() == other.__hash__()
 
 #
 # The MediaFile class, represents a media file.
@@ -150,27 +157,10 @@ class MediaFile():
     media_types = { 0: 'Unknown', 1: 'Music', 2: 'Audiobook', 6: 'Music Video', 9: 'Movie',
                 10: 'TV Show', 11: 'Booklet', 14: 'Ringtone'}
 
-    ## Stuff to handle extracting the tag info out of the XML format mkv uses.
-    tag_xpath = '/Tags/Tag/Simple/Name[string() = $name]/..'
-    ## Tags we are interested in.
-    # Multiple instances of these tags may be present.
-    multi_tags = [ 'ACTOR' ]
-    crew_tags =  [ 'DIRECTOR', 'ASSISTANT_DIRECTOR', 'DIRECTOR_OF_PHOTOGRAPHY', 'WRITEN_BY', 
-                   'EXECUTIVE_PRODUCER', 'SCREENPLAY_BY', 'ORIGINAL_MUSIC_COMPOSER', 'ART_DIRECTION', 'COPRODUCER',
-                   'PRODUCER', 'EDITED_BY'
-                    ]
-    # There should only be one of these, we will update the values, which allows us to edit the data.
-    unique_tags =  ['TITLE', 'SHOW', 'SUMMARY', 'SEASON', 'EPISODE', 'DATE_RELEASED', 'SUBTITLE', 'MEDIA_TYPE',
-                   'DESCRIPTION', 'TMDB', 'GENRE', 'CASTING', 'SUBTITLE' ]
-    #
-    # The tags we are interested in pulling from the file.
-    #
-    metadata_tags = multi_tags + crew_tags + unique_tags
     def __init__(self, file):
         self.file = file
         self.metadata = {'file_path': os.path.dirname(file), 'file_name': os.path.basename(file),
                          'tags': {'cast': [], 'genres': [], 'crew': []}}
-        self.properties = []
         self.changes = False
 
         # get some sane defaults for the file.
@@ -182,37 +172,10 @@ class MediaFile():
         return "{}".format(
             {k: val for k, val in self.__dict__.items() if not str(hex(id(val))) in str(val)}
             )
-    #
-    # Some properties we'll have multiples of but with different hash values (eg. Director, Actor etc) 
-    # Others we only want one of tags such as title, description, summary etc.
-    # this is what we do with this.
-    #
-    def uniqueProperty(self, property):
-        #
-        # If the hash value already present (name + value)
-        # don't add another, just return.
-        #
-        if property in self.properties:
-            return
-        if property.name in self.unique_tags:
-            for prop in self.properties:
-                if property.name == prop.name:
-                    prop.value = property.value
-                    return
-            self.properties.append(property)
-            return
-        # 
-        # If we got here it's either a unique property that hasn't been added or a non unique property that needs to be 
-        # added.
-        #
-        self.properties.append(property)
-
-    def remove_property(self, name):
-        self.properties = [prop for prop in self.properties if prop.name != name]
 
     #
-    # Record an edit made in the UI. Updates both the tags shown in the UI and the property that gets written to
-    # the file on save, and marks the file as changed. An empty value removes the tag from the file.
+    # Record an edit made in the UI. metadata['tags'] is what gets written to the file on save, so this updates it
+    # and marks the file as changed. An empty value removes the tag from the file.
     # Returns True if anything changed.
     #
     def set_tag(self, name, value):
@@ -223,10 +186,6 @@ class MediaFile():
         if key in tags and str(tags[key]) == str(value):
             return False
         tags[key] = value
-        if str(value) == '':
-            self.remove_property(name)
-        else:
-            self.uniqueProperty(Property(name, value))
         self.changes = True
         return True
 
@@ -234,15 +193,11 @@ class MediaFile():
         self.metadata['tags']['genres'] = list(genres)
         return self.set_tag('GENRE', '|'.join(genres))
 
-    def lowercase_keys(self, obj):
-        if isinstance(obj, dict):
-          obj = {key.lower(): value for key, value in obj.items()}
-          for key, value in obj.items():         
-            if isinstance(value, list):
-              for idx, item in enumerate(value):
-                value[idx] = self.lowercase_keys(item)
-            obj[key] = self.lowercase_keys(value)
-        return obj
+    def is_tvshow(self):
+        try:
+            return int(self.metadata['tags'].get('media_type')) == 10
+        except (TypeError, ValueError):
+            return False
 
     def parse_year(self, file_name):
         year = None
@@ -290,70 +245,116 @@ class MediaFile():
             tags['episode'] = int(episode)
             tags['season'] =  int(season)
             tags['media_type'] =  str(10)
-            self.uniqueProperty(Property('SHOW', " ".join(show.split())))
-            self.uniqueProperty(Property('SEASON', season))
-            self.uniqueProperty(Property('EPISODE', episode))
-            self.uniqueProperty(Property('TITLE', tags['title']))
-            self.uniqueProperty(Property('MEDIA_TYPE', 10))
         else:
             # We assume a movie here bit could be any type of media. 
-            self.uniqueProperty(Property('TITLE', file))
-            self.uniqueProperty(Property('MEDIA_TYPE', 9))
             tags['title'] = file
             tags['media_type'] = str(9)
-        self.metadata['tags'].update(tags)
 
     def analyze_file(self):
-        _, temp_file = tempfile.mkstemp(suffix='.xml')
+        fd, temp_file = tempfile.mkstemp(suffix='.xml')
+        os.close(fd)
         try:
-            output = subprocess.run(['mkvextract', self.file, 'tags', '--global-tags', temp_file],
-                                    text = True, check = True, capture_output = True, universal_newlines = True)
-        except subprocess.CalledProcessError as Err:
-            print ("Error encountered {Err}")
+            try:
+                subprocess.run(['mkvextract', self.file, 'tags', '--global-tags', temp_file],
+                               text = True, check = True, capture_output = True)
+            except (subprocess.CalledProcessError, OSError) as Err:
+                print (f"Error encountered {Err}")
+                return
+            try:
+                root = ET.parse(temp_file).getroot()
+            except ET.XMLSyntaxError:
+                print (f"No tag data in {self.file}")
+                return
+        finally:
             os.remove(temp_file)
-            return
-        try:
-            root = ET.parse(temp_file).getroot()
-        except ET.XMLSyntaxError as Err:
-            print (f"No tag data in {self.file}")
+        self.read_tags(root)
+
+    #
+    # Read the tags extracted from the file into metadata['tags']. Understands the show (70), season (60) and
+    # movie/episode (50) levels, as well as the flat layout older versions of tagmkv wrote.
+    #
+    def read_tags(self, root):
+        found = {'cast': [], 'crew': [], 'genres': []}
+        for tag in root.findall('Tag'):
+            level = (tag.findtext('Targets/TargetTypeValue') or '').strip()
+            level = int(level) if level.isdigit() else TARGET_ITEM
+            for simple in tag.findall('Simple'):
+                name = (simple.findtext('Name') or '').strip()
+                value = simple.findtext('String')
+                if not name or value is None:
+                    continue
+                if level >= TARGET_COLLECTION:
+                    self.read_show_tag(found, name, value)
+                elif level >= TARGET_SEASON:
+                    if name == 'PART_NUMBER':
+                        found['season'] = self.to_int(value)
+                elif level == TARGET_ITEM:
+                    self.read_item_tag(found, name, value, simple)
+        if not found['cast']:
+            del found['cast']
+        if not found['crew']:
+            del found['crew']
+        if found['genres']:
+            found['genre'] = '|'.join(found['genres'])
         else:
-            os.remove(temp_file)
-            xml_tags = dict()
-            xml_tags['cast'] = []
-            xml_tags['crew'] = []
-            for tag in self.metadata_tags:
-                elem = root.xpath(self.tag_xpath, name = tag)
-                if elem:
-                    for item in elem:
-                        for sub_elem in item.getchildren():
-                            # We have an actor/character combo
-                            if sub_elem.text == 'ACTOR':
-                                parent = item.xpath('Simple/String')
-                                value  = item.xpath('String')
-                                actor = {str(tag): value[0].text}
-                                prop_actor = Property('ACTOR', value[0].text)
-                                if parent:
-                                    if parent[0] is not None:
-                                        actor['CHARACTER'] = parent[0].text
-                                        prop_actor.setChild('CHARACTER', parent[0].text)
-                                xml_tags['cast'].append(actor)
-                                self.uniqueProperty(prop_actor)
-                                break
-                                
-                            if sub_elem.tag == 'String':
-                                if str(tag) in self.crew_tags:
-                                    crew_tag = {'job': str(tag), 'person': sub_elem.text }
-                                    xml_tags['crew'].append(crew_tag)
-                                    #print (f"crew: {tag} -> {sub_elem.text} parsed")
-                                else:
-                                    self.uniqueProperty(Property(tag, sub_elem.text))
-                                    xml_tags[str(tag)] = sub_elem.text
-            if 'GENRE' in xml_tags:
-                xml_tags['genres'] = self.media_file_unpack_genres(xml_tags['GENRE'])
-            if 'TMDB' in xml_tags:
-                prefix, tmdb_id = xml_tags['TMDB'].split('/')
-                xml_tags['tmdb_id'] = tmdb_id
-            self.metadata['tags'].update(self.lowercase_keys(xml_tags))
+            del found['genres']
+        if found.get('tmdb') and '/' in found['tmdb']:
+            found['tmdb_id'] = found['tmdb'].split('/', 1)[1]
+        if 'show' in found:
+            found['media_type'] = str(10)
+        self.metadata['tags'].update(found)
+
+    def read_show_tag(self, found, name, value):
+        if name == 'TITLE':
+            found['show'] = value
+        elif name in ('SUMMARY', 'DESCRIPTION', 'SYNOPSIS'):
+            found.setdefault('summary', value)
+        elif name == 'GENRE':
+            found['genres'] += self.media_file_unpack_genres(value)
+        elif name == 'TMDB':
+            found['tmdb'] = value
+
+    def read_item_tag(self, found, name, value, simple):
+        if name == 'TITLE':
+            found['title'] = value
+        elif name == 'PART_NUMBER':
+            found['episode'] = self.to_int(value)
+        elif name in ('DESCRIPTION', 'SUMMARY', 'DATE_RELEASED', 'SUBTITLE'):
+            found[name.lower()] = value
+        elif name == 'GENRE':
+            found['genres'] += self.media_file_unpack_genres(value)
+        elif name == 'TMDB':
+            found.setdefault('tmdb', value)
+        elif name == 'CONTENT_TYPE':
+            for media_type, media_name in self.media_types.items():
+                if media_name.lower() == value.strip().lower():
+                    found['media_type'] = str(media_type)
+        elif name in ('MEDIA_TYPE', '_MEDIA_TYPE'):
+            # Written by older versions of tagmkv.
+            found.setdefault('media_type', value)
+        elif name == 'SHOW':
+            found.setdefault('show', value)
+        elif name == 'SEASON':
+            found.setdefault('season', self.to_int(value))
+        elif name == 'EPISODE':
+            found.setdefault('episode', self.to_int(value))
+        elif name == 'ACTOR':
+            actor = {'actor': value, 'character': ''}
+            for child in simple.findall('Simple'):
+                if (child.findtext('Name') or '').strip() == 'CHARACTER':
+                    actor['character'] = child.findtext('String') or ''
+            found['cast'].append(actor)
+        elif name not in NON_CREW_ITEM_TAGS:
+            job = LEGACY_CREW_TAGS.get(name, name)
+            if job in CREW_TAGS or job.startswith('_'):
+                found['crew'].append({'job': job, 'person': value})
+
+    @staticmethod
+    def to_int(value):
+        try:
+            return int(str(value).strip())
+        except ValueError:
+            return 0
 
     def media_file_pack_genres(self, tags):
         if tags:
@@ -365,7 +366,7 @@ class MediaFile():
             return None
 
     def media_file_unpack_genres(self, tag):
-        return tag.split('|')
+        return [genre.strip() for genre in tag.split('|') if genre.strip()]
 
     def get_media_file_metadata(self):
         return getattr(self, 'metadata')
@@ -377,36 +378,75 @@ class MediaFile():
         metadata = getattr(self, 'metadata')
         return (metadata['tags'])
 
+    #
+    # XML helpers. Empty values are not written: an empty tag would block the value from a higher level.
+    #
+    @staticmethod
+    def add_simple_tag(parent, name, value, children=()):
+        if value is None or str(value).strip() == '':
+            return None
+        simple = ET.SubElement(parent, 'Simple')
+        ET.SubElement(simple, 'Name').text = name
+        ET.SubElement(simple, 'String').text = str(value)
+        for child_name, child_value in children:
+            MediaFile.add_simple_tag(simple, child_name, child_value)
+        return simple
+
+    @staticmethod
+    def add_target_tag(root, level, target_type):
+        tag = ET.SubElement(root, 'Tag')
+        targets = ET.SubElement(tag, 'Targets')
+        ET.SubElement(targets, 'TargetTypeValue').text = str(level)
+        if target_type:
+            ET.SubElement(targets, 'TargetType').text = target_type
+        return tag
+
+    #
+    # Build the global tags. A movie is one tag at level 50 (MOVIE). A TV episode is split over the levels the
+    # Matroska spec defines: the show at 70 (COLLECTION), the season at 60 (SEASON) and the episode at 50 (EPISODE),
+    # with the season and episode numbers stored as PART_NUMBER.
+    #
     def GenerateXML(self):
+        tags = self.metadata['tags']
         root = ET.Element('Tags')
-        tag = ET.Element('Tag')
-        root.append(tag)
-        targets = ET.Element('Targets')
-        tag.append(targets)
-        targetTypeValue = ET.Element('TargetTypeValue')
-        targetTypeValue.text = '50'
-        targets.append(targetTypeValue)
-        for property in set(self.properties):
-            simple = ET.Element('Simple')
-            name = ET.Element('Name')
-            name.text = property.name
-            simple.append(name)
-            tag.append(simple)
-            string = ET.Element('String')
-            string.text = str(property.value)
-            simple.append(string)
-            child = property.getChild()
-            if child != None:
-                child_simple = ET.Element('Simple')
-                simple.append (child_simple)
-                name = ET.Element('Name')
-                name.text = child.name
-                child_simple.append(name)
-                string = ET.Element('String')
-                string.text = child.value
-                child_simple.append(string)
+        genres = tags.get('genres') or []
+        try:
+            content_type = self.media_types.get(int(tags.get('media_type')))
+        except (TypeError, ValueError):
+            content_type = None
+        if self.is_tvshow():
+            show = self.add_target_tag(root, TARGET_COLLECTION, 'COLLECTION')
+            self.add_simple_tag(show, 'TITLE', tags.get('show'))
+            self.add_simple_tag(show, 'SUMMARY', tags.get('summary'))
+            for genre in genres:
+                self.add_simple_tag(show, 'GENRE', genre)
+            self.add_simple_tag(show, 'TMDB', tags.get('tmdb'))
+            self.add_simple_tag(show, 'CONTENT_TYPE', content_type)
+            season = self.add_target_tag(root, TARGET_SEASON, 'SEASON')
+            self.add_simple_tag(season, 'PART_NUMBER', self.to_int(tags.get('season') or 0) or None)
+            item = self.add_target_tag(root, TARGET_ITEM, 'EPISODE')
+            self.add_simple_tag(item, 'TITLE', tags.get('title'))
+            self.add_simple_tag(item, 'PART_NUMBER', self.to_int(tags.get('episode') or 0) or None)
+        else:
+            item = self.add_target_tag(root, TARGET_ITEM, 'MOVIE' if content_type == 'Movie' else None)
+            self.add_simple_tag(item, 'TITLE', tags.get('title'))
+            for genre in genres:
+                self.add_simple_tag(item, 'GENRE', genre)
+            self.add_simple_tag(item, 'TMDB', tags.get('tmdb'))
+            self.add_simple_tag(item, 'CONTENT_TYPE', content_type)
+        self.add_simple_tag(item, 'SUBTITLE', tags.get('subtitle'))
+        self.add_simple_tag(item, 'DESCRIPTION', tags.get('description'))
+        self.add_simple_tag(item, 'DATE_RELEASED', tags.get('date_released'))
+        for actor in tags.get('cast') or []:
+            self.add_simple_tag(item, 'ACTOR', actor.get('actor'), [('CHARACTER', actor.get('character'))])
+        for crew in tags.get('crew') or []:
+            self.add_simple_tag(item, crew['job'], crew.get('person'))
+        # A tag must hold at least one SimpleTag, drop any level we had nothing for.
+        for tag in root.findall('Tag'):
+            if tag.find('Simple') is None:
+                root.remove(tag)
         # Generate the xml file.
-        return ET.tostring(root, xml_declaration=True, pretty_print=True, 
+        return ET.tostring(root, xml_declaration=True, pretty_print=True, encoding='UTF-8',
                              doctype='<!DOCTYPE Tags SYSTEM "matroskatags.dtd">')
 
     @staticmethod
@@ -505,9 +545,16 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
     #
     # Translate tmdb metadata info to official matroska tags.
     #
-    tmdb_to_matroska = dict({'Writer': 'WRITEN_BY', 'Screenplay': 'SCREENPLAY_BY', 'Editor': 'EDITED_BY', 'Director': 'DIRECTOR',
-                             'Director of Photography': 'DIRECTOR_OF_PHOTOGRAPHY', 'Co-Producer': 'COPRODUCER', 
-                             'Executive Producer': 'EXECUTIVE_PRODUCER'})
+    tmdb_to_matroska = dict({'Writer': 'WRITTEN_BY', 'Story': 'WRITTEN_BY', 'Novel': 'WRITTEN_BY',
+                             'Screenplay': 'SCREENPLAY_BY', 'Teleplay': 'SCREENPLAY_BY', 'Editor': 'EDITED_BY',
+                             'Director': 'DIRECTOR', 'First Assistant Director': 'ASSISTANT_DIRECTOR',
+                             'Assistant Director': 'ASSISTANT_DIRECTOR',
+                             'Director of Photography': 'DIRECTOR_OF_PHOTOGRAPHY', 'Producer': 'PRODUCER',
+                             'Co-Producer': 'COPRODUCER', 'Executive Producer': 'EXECUTIVE_PRODUCER',
+                             'Original Music Composer': 'COMPOSER', 'Music': 'COMPOSER',
+                             'Art Direction': 'ART_DIRECTOR', 'Production Design': 'PRODUCTION_DESIGNER',
+                             'Costume Design': 'COSTUME_DESIGNER', 'Choreographer': 'CHOREOGRAPHER',
+                             'Sound Engineer': 'SOUND_ENGINEER'})
     def __init__(self):
         QtWidgets.QMainWindow.__init__(self)
         Ui_MainWindow.__init__(self)
@@ -683,7 +730,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         for crew_member in crew:
             # Matroska wants tags stored with underscores instead of spaces and in upper case, this will reverse it for 
             # display purposes.
-            job = ' '.join(crew_member['job'].split('_')).title()
+            job = ' '.join(crew_member['job'].strip('_').split('_')).title()
             row = (QStandardItem(crew_member['person']), QStandardItem(job))
             self.crew_model.appendRow(row)
             self.crew_model.layoutChanged.emit()
@@ -756,9 +803,6 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
     def media_file_fill_cast_tags(self, file, cast):
         cast_tags = []
         for cast_member in cast:
-            actor = Property('ACTOR', cast_member['name'])
-            actor.setChild('CHARACTER', cast_member['character'])
-            file.uniqueProperty(actor)
             cast_tags.append({'actor': cast_member['name'], 'character': cast_member['character']})
         return cast_tags
 
@@ -768,12 +812,11 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             print (f"{crew_member['job']} - {crew_member['name']}")
             if crew_member['job'] in self.tmdb_to_matroska:
                 job = self.tmdb_to_matroska[crew_member['job']]
-                print (f"{crew_member['job']} -> {job}")
             else:
-                # We mark it as an 'unoffical tag'
-                job = '_'+crew_member['job']
-            crew_tags.append({'job': job, 'person': crew_member['name']})         
-            file.uniqueProperty(Property('_'.join(job.split(' ')).upper(), crew_member['name']))
+                # Not an official tag, crew_tag_name() marks it with a leading '_'.
+                job = crew_tag_name(crew_member['job'])
+            print (f"{crew_member['job']} -> {job}")
+            crew_tags.append({'job': job, 'person': crew_member['name']})
         return crew_tags
 
     def media_file_fill_show_tags(self, show):
@@ -783,16 +826,12 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         tags['show'] = show['name']
         tags['summary'] = show['overview']
         tags['tmdb_id'] = show['id']
-        file.uniqueProperty(Property('SUMMARY', show['overview']))
-        file.uniqueProperty(Property('SHOW', show['name']))
         genres = []
         for genre in show['genres']:
             genres.append(genre['name'])
         tags['genres'] = genres 
         tags['genre'] = '|'.join(genres)
         tags['tmdb'] = f"tv/{show['id']}"
-        file.uniqueProperty(Property('GENRE', '|'.join(genres)))
-        file.uniqueProperty(Property('TMDB', f"tv/{show['id']}"))
         episode = Episode()
         episode_details = episode.details(show['id'], tags['season'], tags['episode'], append_to_response="credits")
         tags['title'] = episode_details['name']
@@ -800,9 +839,6 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         tags['date_released'] = episode_details['air_date']
         tags['cast'] = self.media_file_fill_cast_tags(file, episode_details['credits']['cast'])
         tags['crew'] = self.media_file_fill_crew_tags(file, episode_details['credits']['crew'])
-        file.uniqueProperty(Property('TITLE', episode_details['name']))
-        file.uniqueProperty(Property('DESCRIPTION', episode_details['overview']))
-        file.uniqueProperty(Property('DATE_RELEASED', episode_details['air_date']))
         file.changes = True
         self.update_metadata_display(file.metadata)
         print ("Allow more lookups.")
@@ -816,17 +852,12 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         tags['tmdb'] = f"movie/{movie['id']}"
         tags['title'] = movie['title']
         tags['description'] = movie['overview']
-        file.uniqueProperty(Property('TMDB', f"movie/{movie['id']}"))
-        file.uniqueProperty(Property('TITLE', movie['title']))
-        file.uniqueProperty(Property('DESCRIPTION', movie['overview']))
         genres = []
         for genre in movie['genres']:
             genres.append(genre['name'])
         tags['genres'] = genres 
         tags['genre'] = '|'.join(genres)
         tags['date_released'] = movie['release_date']
-        file.uniqueProperty(Property('DATE_RELEASED', movie['release_date']))
-        file.uniqueProperty(Property('GENRE', '|'.join(genres)))
         tags['cast'] = self.media_file_fill_cast_tags(file, movie['credits']['cast'])
         tags['crew'] = self.media_file_fill_crew_tags(file, movie['credits']['crew'])
         file.changes = True
