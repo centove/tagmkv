@@ -24,6 +24,22 @@ The first time tagmkv starts without a key it asks for one, and saves it once TM
 (in ~/.config/tagmkv/tagmkv.ini on Linux). You can change it later from File > Set TMDB API Key.
 If the TMDB_API_KEY environment variable is set, it is used instead of the saved key.
 
+## Settings
+tagmkv keeps its settings in `tagmkv.ini` (`~/.config/tagmkv/tagmkv.ini` on Linux). Change them from
+File > Settings, or edit the file while tagmkv is not running. A blank value means the default.
+
+    [tools]
+    mkvextract=mkvextract      ; a name looked up on PATH, or the full path to the program
+    mkvpropedit=mkvpropedit
+
+    [paths]
+    last_open_dir=/media/videos ; where the Open dialog starts, remembered automatically
+
+    [tmdb]
+    api_key=...                 ; overridden by the TMDB_API_KEY environment variable
+
+The window size and position are remembered there too.
+
 cd into the tagmkv directory and run tagmkv.py 
 point it at some MKV files and you can set the metadata as presented in the UI. [CTRL+S] will save to the mkvfile.
 
@@ -31,7 +47,7 @@ This works for me and my layout, feel free to modify and send pull requests for 
 
 
 ## Tests
-The tests cover filename parsing and the tags written to the file. They need no display, no TMDB key and no
+The tests cover filename parsing, the tags written to the file, and the settings. They need no display, no TMDB key and no
 mkvtoolnix: mkvextract and TMDB are stubbed, and Qt runs offscreen.
 
     pip install -r requirements-dev.txt
