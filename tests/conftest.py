@@ -1,0 +1,52 @@
+"""
+Shared test setup. The tests import tagmkv.py directly, so they need PyQt5 and tmdbv3api installed, but they do not
+need a display, a network connection to TMDB, or mkvtoolnix: no window is created, TMDB is never called, and
+mkvextract is replaced with a stub.
+"""
+import os
+import sys
+
+import pytest
+
+# Qt must not look for a display, even if something creates a widget by accident.
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import tagmkv  # noqa: E402
+
+
+@pytest.fixture
+def mkvextract(monkeypatch):
+    """
+    Replace mkvextract with a stub. Set `stub.xml` to the tag XML the "file" holds (bytes or str), or leave it None to
+    behave like a file with no tags. `stub.calls` records each command line.
+    """
+    class Stub:
+        xml = None
+        error = None
+        calls = []
+
+        def __call__(self, cmd, **kwargs):
+            self.calls.append(cmd)
+            if self.error:
+                raise self.error
+            assert cmd[0] == 'mkvextract' and cmd[2] == 'tags'
+            out = cmd[-1]
+            data = self.xml or b''
+            if isinstance(data, str):
+                data = data.encode('utf-8')
+            with open(out, 'wb') as f:
+                f.write(data)
+
+    stub = Stub()
+    stub.calls = []
+    monkeypatch.setattr(tagmkv.subprocess, 'run', stub)
+    return stub
+
+
+@pytest.fixture
+def media_file(mkvextract):
+    """Make a MediaFile from a file name alone, as if the file had no tags in it."""
+    def make(name, path='/media/videos'):
+        return tagmkv.MediaFile(os.path.join(path, name))
+    return make

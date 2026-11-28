@@ -25,7 +25,9 @@ from tmdbv3api.exceptions import TMDbException
 
 import pprint
 
-qt_creator_file = sys.path[0] + "/ui/main_window.ui"
+# Where tagmkv.py lives, so the UI files and genre caches are found wherever it is run or imported from.
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+qt_creator_file = os.path.join(APP_DIR, "ui", "main_window.ui")
 Ui_MainWindow, QtBaseClass = uic.loadUiType(qt_creator_file)
 '''
 Thread support
@@ -140,9 +142,9 @@ def crew_tag_name(job):
 #
 class MediaFile():
     ## Patherns to parse some info from the filename
-    tvshow_regex = '(?P<show>^\w.+)(?P<season>[sS]\d{2,3})(?P<episode>[eE]\d{2,3})(?P<episode_title>.*)$'
-    yearRx = '([\(\[ \.\-])([1-2][0-9]{3})([\.\-\)\]_,+])'
-    sizeRx = '([\s-]+?)([0-9]{3,4}[i|p])'
+    tvshow_regex = r'(?P<show>^\w.+)(?P<season>[sS]\d{2,3})(?P<episode>[eE]\d{2,3})(?P<episode_title>.*)$'
+    yearRx = r'([\(\[ \.\-])([1-2][0-9]{3})([\.\-\)\]_,+]|$)'
+    sizeRx = r'([\s._-]+?)([0-9]{3,4}[i|p])'
     sizes = ['480p', '720p', '1080p', '480i', '720i', '1080i']
     '''
     Media Type  Stik
@@ -206,7 +208,8 @@ class MediaFile():
             yearInt = int(yearMatch.group(2))
             if yearInt > 1900 and yearInt < (datetime.date.today().year + 1):
                 year = yearInt
-                file_name = file_name.replace(yearMatch.group(1) + yearMatch.group(2) + yearMatch.group(3), '')
+                # Leave a space so the words either side of the year don't run together.
+                file_name = file_name.replace(yearMatch.group(1) + yearMatch.group(2) + yearMatch.group(3), ' ')
         return file_name, year
 
     def parse_size(self, file_name):
@@ -247,7 +250,11 @@ class MediaFile():
             tags['media_type'] =  str(10)
         else:
             # We assume a movie here bit could be any type of media. 
-            tags['title'] = file
+            title = file
+            if ' ' not in os.path.splitext(file_name)[0]:
+                # Scene style names (The.Matrix.1999.mkv) use dots or underscores for spaces.
+                title = re.sub(r"[\._]", " ", title)
+            tags['title'] = " ".join(title.split()).strip(' -')
             tags['media_type'] = str(9)
 
     def analyze_file(self):
@@ -482,7 +489,7 @@ class MediaFileModel(QtCore.QAbstractListModel):
 class SearchResults(QDialog):
     def __init__(self, results, tmdb):
         super(SearchResults, self).__init__()
-        self.w = loadUi(sys.path[0] + '/ui/tmdb_lookup_results.ui', self)
+        self.w = loadUi(os.path.join(APP_DIR, 'ui', 'tmdb_lookup_results.ui'), self)
         self.tmdb = tmdb
         self.tmdb_config = Configuration().info()
         self.search_results = results
@@ -568,14 +575,15 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.setup_cast_model()
         self.setup_crew_model()
         self.threadpool = QThreadPool()
-#        self.setup_tmdb()
+        # TMDB starts in a worker thread. Until it is done there is no self.tmdb to look anything up with, so start
+        # from the cached genre lists and let the worker fetch any that are missing.
+        self.tmdb = None
+        self.tv_genres = self.load_genres('tv_genres')
+        self.movie_genres = self.load_genres('movie_genres')
 
         worker = Worker(self.setup_tmdb, progress_callback=None)
         worker.signals.finished.connect(self.tmdb_complete)
         self.threadpool.start(worker)
-
-        self.tv_genres = self.get_tv_genres()
-        self.movie_genres = self.get_movie_genres()
 
         self.media_file_metadata_lookup_btn.setEnabled(False)
         self.media_file_tvshow_frame.setEnabled(False)
@@ -622,10 +630,23 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.tmdb.language = "en"
         config = Configuration()
         self.tmdb_config = config.info()
+        # Fetch the genre lists now that TMDB is up, on first run there is no cache yet.
+        if not self.tv_genres:
+            self.tv_genres = self.get_tv_genres()
+        if not self.movie_genres:
+            self.movie_genres = self.get_movie_genres()
 
     def tmdb_complete(self):
         print ("tmdb initialized, enable lookups")
         self.media_file_metadata_lookup_btn.setEnabled(True)
+        # A file opened before the genres arrived was shown with an empty genre list.
+        mediafile = self.current_media_file()
+        if mediafile:
+            self.updating_display = True
+            try:
+                self.media_file_update_genres(mediafile.get_media_file_metadata())
+            finally:
+                self.updating_display = False
 
     def get_tv_genres(self):
         genres = self.load_genres('tv_genres')
@@ -654,13 +675,13 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
     def load_genres(self, genre):
         try:
-            with open(f"{sys.path[0]}/{genre}.pkl", 'rb') as f:
+            with open(f"{APP_DIR}/{genre}.pkl", 'rb') as f:
                 return pickle.load(f)
         except:
                 return None
 
     def save_genres(self, genre, genres):
-        with open(f"{sys.path[0]}/{genre}.pkl", 'wb') as f:
+        with open(f"{APP_DIR}/{genre}.pkl", 'wb') as f:
             pickle.dump(genres, f)
 
     def setup_media_types(self):
