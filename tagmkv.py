@@ -207,6 +207,33 @@ class MediaFile():
         #
         self.properties.append(property)
 
+    def remove_property(self, name):
+        self.properties = [prop for prop in self.properties if prop.name != name]
+
+    #
+    # Record an edit made in the UI. Updates both the tags shown in the UI and the property that gets written to
+    # the file on save, and marks the file as changed. An empty value removes the tag from the file.
+    # Returns True if anything changed.
+    #
+    def set_tag(self, name, value):
+        tags = self.metadata['tags']
+        key = name.lower()
+        if value is None:
+            value = ''
+        if key in tags and str(tags[key]) == str(value):
+            return False
+        tags[key] = value
+        if str(value) == '':
+            self.remove_property(name)
+        else:
+            self.uniqueProperty(Property(name, value))
+        self.changes = True
+        return True
+
+    def set_genres(self, genres):
+        self.metadata['tags']['genres'] = list(genres)
+        return self.set_tag('GENRE', '|'.join(genres))
+
     def lowercase_keys(self, obj):
         if isinstance(obj, dict):
           obj = {key.lower(): value for key, value in obj.items()}
@@ -485,6 +512,8 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         QtWidgets.QMainWindow.__init__(self)
         Ui_MainWindow.__init__(self)
         self.current_path = os.getcwd() 
+        # Set while the UI is being filled from a file, so the edit handlers don't treat it as a user edit.
+        self.updating_display = False
         self.setupUi(self)
         self.model = MediaFileModel()
         self.media_file_view.setModel(self.model)
@@ -508,6 +537,18 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.media_file_view.selectionModel().selectionChanged.connect(self.media_file_view_row_changed)
         self.media_file_genre_list.itemClicked.connect(self.media_file_genre_list_item_clicked)
         self.media_file_media_types.activated.connect(self.media_file_media_types_activated)
+        # Manual edits
+        self.media_file_title.textEdited.connect(lambda text: self.media_file_edit_tag('TITLE', text))
+        self.media_file_description.textChanged.connect(
+            lambda: self.media_file_edit_tag('DESCRIPTION', self.media_file_description.toPlainText()))
+        self.media_file_tvshow.textEdited.connect(lambda text: self.media_file_edit_tag('SHOW', text))
+        self.media_file_tvshow_summary.textChanged.connect(
+            lambda: self.media_file_edit_tag('SUMMARY', self.media_file_tvshow_summary.toPlainText()))
+        self.media_file_tvshow_season.valueChanged.connect(lambda value: self.media_file_edit_tag('SEASON', value))
+        self.media_file_tvshow_episode.valueChanged.connect(lambda value: self.media_file_edit_tag('EPISODE', value))
+        self.media_file_release_date.dateChanged.connect(
+            lambda date: self.media_file_edit_tag('DATE_RELEASED', date.toString('yyyy-MM-dd')))
+        self.media_file_genre_tag.textEdited.connect(self.media_file_genre_tag_edited)
         self.actionOpenFiles.triggered.connect(self.files_dialog)
         self.actionSaveFile.triggered.connect(self.save_file)
         self.actionCloseFile.triggered.connect(self.close_file)
@@ -583,9 +624,9 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
     # Update TV show group
     def update_tvshow(self, metadata):
         tags = metadata['tags']
-        self.media_file_tvshow.setText(tags['show'])
-        self.media_file_tvshow_season.setValue(int(tags['season']))
-        self.media_file_tvshow_episode.setValue(int(tags['episode']))
+        self.media_file_tvshow.setText(tags.get('show', ''))
+        self.media_file_tvshow_season.setValue(int(tags.get('season') or 0))
+        self.media_file_tvshow_episode.setValue(int(tags.get('episode') or 0))
         if 'summary' in tags:
             self.media_file_tvshow_summary.setPlainText(tags['summary'])
         else:
@@ -612,6 +653,13 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             item.setSelected(False)
 
     def clear_metadata_display(self):
+        self.updating_display = True
+        try:
+            self._clear_metadata_display()
+        finally:
+            self.updating_display = False
+
+    def _clear_metadata_display(self):
         self.cast_model.removeRows(0, self.cast_model.rowCount())
         self.crew_model.removeRows(0, self.crew_model.rowCount())
         self.media_file_file_path.setText('')
@@ -641,6 +689,13 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             self.crew_model.layoutChanged.emit()
 
     def update_metadata_display(self, metadata):
+        self.updating_display = True
+        try:
+            self._update_metadata_display(metadata)
+        finally:
+            self.updating_display = False
+
+    def _update_metadata_display(self, metadata):
         tags = metadata['tags']
         self.media_file_media_types.setCurrentIndex(self.media_file_media_types.findData(int(tags['media_type'])))
         self.media_file_file_name.setText(metadata['file_name'])
@@ -678,14 +733,19 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
     def media_file_update_genres(self, metadata):
         self.media_file_genre_list.clear()
-        if metadata['tags']['media_type'] == 10:
+        # media_type can be a string ('10') when it came from the filename or the file's tags.
+        if int(metadata['tags']['media_type']) == 10:
             genres = self.tv_genres
         else:
             genres = self.movie_genres
-        for genre in genres:
+        for genre in genres or []:
             item = QListWidgetItem(genre['name'])
             self.media_file_genre_list.addItem(item)
-        for genre in metadata['tags']['genres']:
+        self.select_genres(metadata['tags']['genres'])
+
+    def select_genres(self, genres):
+        self.reset_genre_list()
+        for genre in genres:
             matches = self.media_file_genre_list.findItems(genre, Qt.MatchContains)
             for match in matches:
                 match.setSelected(True)
@@ -845,31 +905,61 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             if self.tmdb:
                 self.button_frame.setEnabled(True)
 
+    # The file the metadata widgets are showing, or None.
+    def current_media_file(self):
+        indexes = self.media_file_view.selectionModel().selectedIndexes()
+        if not indexes:
+            return None
+        return self.model.mediafiles[indexes[0].row()]
+
+    # Redraw a file's entry in the list so it shows as changed.
+    def media_file_changed(self, file):
+        row = self.model.mediafiles.index(file)
+        index = self.model.index(row, 0)
+        self.model.dataChanged.emit(index, index)
+
+    def media_file_edit_tag(self, name, value):
+        if self.updating_display:
+            return
+        file = self.current_media_file()
+        if file and file.set_tag(name, value):
+            self.media_file_changed(file)
+
     def media_file_media_types_activated(self, index):
         media_type = int(self.media_file_media_types.itemData(index))
-        index = media_file_view.selectionModel().curentIndex()
-        file  = self.model.mediafiles[index.row()]
-        if media_type == 10:
-            self.media_file_tvshow_frame.setEnabled(True)
-        else:
-            self.media_file_tvshow_frame.setEnabled(False)
-        file.metadata['tags']['media_type'] = media_type
-        file.metadata['changed'] = True
+        file = self.current_media_file()
+        if file is None:
+            return
+        if int(file.metadata['tags']['media_type']) == media_type:
+            return
+        file.set_tag('MEDIA_TYPE', media_type)
+        self.media_file_changed(file)
+        # Switch the TV show fields and the genre list over to the new type.
+        self.update_metadata_display(file.metadata)
 
     def media_file_genre_list_item_clicked(self, item):
-        indexes = self.media_file_view.selectionModel().selectedIndexes()
-        if indexes:
-            index = indexes[0]
-            file  = self.model.mediafiles[index.row()]
-            genres = file.metadata['tags']['genres']
-            if item.isSelected():
+        file = self.current_media_file()
+        if file is None:
+            return
+        genres = list(file.metadata['tags']['genres'])
+        if item.isSelected():
+            if item.text() not in genres:
                 genres.append(item.text())
-            else:
-                genres.remove(item.text())
-            file.metadata['tags']['genre'] = '|'.join(genres)
-            file.metadata['changed'] = True
-            self.media_file_genre_tag.setText(file.metadata['tags']['genre'])
-        # nothing selected
+        else:
+            genres = [genre for genre in genres if genre != item.text()]
+        if file.set_genres(genres):
+            self.media_file_changed(file)
+        self.media_file_genre_tag.setText(file.metadata['tags']['genre'])
+
+    # The genre text box holds the genres separated by '|'.
+    def media_file_genre_tag_edited(self, text):
+        file = self.current_media_file()
+        if file is None:
+            return
+        genres = [genre.strip() for genre in text.split('|') if genre.strip()]
+        if file.set_genres(genres):
+            self.media_file_changed(file)
+        self.select_genres(genres)
 
     def media_file_metadata_lookup (self):
         media_type_name = self.media_file_media_types.currentText()
@@ -913,7 +1003,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             if ok:
                 print (f"Tags written: {output}")
                 ok, output = self.run_mkvpropedit(mediafile, ['--edit', 'info', '--set',
-                                                              f"title={mediafile.metadata['tags']['title']}"])
+                                                              f"title={mediafile.metadata['tags'].get('title', '')}"])
                 if ok:
                     print (f"Title set: {output}")
         finally:
