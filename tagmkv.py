@@ -11,6 +11,7 @@ import re
 import datetime
 import subprocess
 import tempfile
+import shutil
 import xmltodict
 import argparse, traceback
 import lxml.etree as ET
@@ -262,7 +263,7 @@ class MediaFile():
         os.close(fd)
         try:
             try:
-                subprocess.run(['mkvextract', self.file, 'tags', '--global-tags', temp_file],
+                subprocess.run([tool_path('mkvextract'), self.file, 'tags', '--global-tags', temp_file],
                                text = True, check = True, capture_output = True)
             except (subprocess.CalledProcessError, OSError) as Err:
                 print (f"Error encountered {Err}")
@@ -560,6 +561,55 @@ def app_settings():
     return QSettings(QSettings.IniFormat, QSettings.UserScope, 'tagmkv', 'tagmkv')
 
 
+# The settings kept in tagmkv.ini (~/.config/tagmkv/tagmkv.ini on Linux) and their defaults. The file can be edited by
+# hand while tagmkv is not running, or from File > Settings. tmdb/api_key is there too, see load_api_key.
+SETTINGS_DEFAULTS = {
+    # mkvtoolnix programs: a bare name is looked up on PATH, or give the full path to the program.
+    'tools/mkvextract': 'mkvextract',
+    'tools/mkvpropedit': 'mkvpropedit',
+    # The folder the Open dialog starts in, remembered from the last time files were opened.
+    'paths/last_open_dir': '',
+}
+
+
+def get_setting(name):
+    """The saved value of a setting from SETTINGS_DEFAULTS, or its default when it is not set or blank."""
+    default = SETTINGS_DEFAULTS[name]
+    value = app_settings().value(name, default, type=str).strip()
+    return value or default
+
+
+def set_setting(name, value):
+    """Save a setting from SETTINGS_DEFAULTS. A blank value puts it back to its default."""
+    if name not in SETTINGS_DEFAULTS:
+        raise KeyError(name)
+    settings = app_settings()
+    settings.setValue(name, (value or '').strip() or SETTINGS_DEFAULTS[name])
+    settings.sync()
+
+
+def write_default_settings():
+    """Add any setting missing from tagmkv.ini with its default, so the file shows everything that can be set."""
+    settings = app_settings()
+    for name, default in SETTINGS_DEFAULTS.items():
+        if not settings.contains(name):
+            settings.setValue(name, default)
+    settings.sync()
+
+
+def tool_path(tool):
+    """The command to run for an mkvtoolnix program ('mkvextract' or 'mkvpropedit'), as set in the settings."""
+    return get_setting(f'tools/{tool}')
+
+
+def find_tool(command):
+    """Where `command` (a name on PATH or a path to a program) is, or None if it cannot be run."""
+    command = os.path.expanduser(command.strip())
+    if not command:
+        return None
+    return shutil.which(command)
+
+
 def load_api_key():
     """The TMDB key from the environment or the saved settings, or None if there is none."""
     key = os.environ.get(API_KEY_ENV, '').strip()
@@ -615,6 +665,85 @@ class ApiKeyDialog(QDialog):
         return self.key_edit.text().strip()
 
 
+class SettingsDialog(QDialog):
+    """
+    Edit the settings in tagmkv.ini: where the mkvtoolnix programs are, and the TMDB API key. Each program shows
+    whether it can be found, so a wrong path is caught here rather than on the next open or save.
+    """
+    TOOLS = ('mkvextract', 'mkvpropedit')
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle('Settings')
+        self.setMinimumWidth(520)
+        layout = QtWidgets.QVBoxLayout(self)
+
+        tools = QtWidgets.QGroupBox('mkvtoolnix')
+        form = QtWidgets.QFormLayout(tools)
+        self.tool_edits, self.tool_status = {}, {}
+        for tool in self.TOOLS:
+            edit = QtWidgets.QLineEdit(tool_path(tool))
+            edit.setPlaceholderText(f'{tool} (looked up on PATH)')
+            browse = QtWidgets.QPushButton('Browse...')
+            browse.clicked.connect(lambda checked=False, tool=tool: self.browse_tool(tool))
+            row = QtWidgets.QHBoxLayout()
+            row.addWidget(edit)
+            row.addWidget(browse)
+            status = QtWidgets.QLabel()
+            status.setWordWrap(True)
+            form.addRow(f'{tool}:', row)
+            form.addRow('', status)
+            self.tool_edits[tool], self.tool_status[tool] = edit, status
+            edit.textChanged.connect(lambda text, tool=tool: self.update_tool_status(tool))
+            self.update_tool_status(tool)
+        layout.addWidget(tools)
+
+        tmdb = QtWidgets.QGroupBox('TMDB')
+        form = QtWidgets.QFormLayout(tmdb)
+        self.key_edit = QtWidgets.QLineEdit(load_api_key() or '')
+        self.key_edit.setPlaceholderText('API key (v3 auth)')
+        form.addRow('API key:', self.key_edit)
+        if os.environ.get(API_KEY_ENV, '').strip():
+            # The environment wins over the saved key, so editing it here would have no effect.
+            self.key_edit.setEnabled(False)
+            note = QtWidgets.QLabel(f'Set by the {API_KEY_ENV} environment variable, which overrides the saved key.')
+            note.setWordWrap(True)
+            form.addRow('', note)
+        layout.addWidget(tmdb)
+
+        self.buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        layout.addWidget(self.buttons)
+
+    def browse_tool(self, tool):
+        start = find_tool(self.tool_command(tool)) or ''
+        path, _ = QFileDialog.getOpenFileName(self, f'Find {tool}', os.path.dirname(start))
+        if path:
+            self.tool_edits[tool].setText(path)
+
+    def tool_command(self, tool):
+        return self.tool_edits[tool].text().strip() or SETTINGS_DEFAULTS[f'tools/{tool}']
+
+    def update_tool_status(self, tool):
+        found = find_tool(self.tool_command(tool))
+        label = self.tool_status[tool]
+        if found:
+            label.setText(f'Found: {found}')
+            label.setStyleSheet('')
+        else:
+            label.setText(f'Not found. Install mkvtoolnix, or give the full path to {tool}.')
+            label.setStyleSheet('color: #c62828')
+
+    def api_key(self):
+        return self.key_edit.text().strip()
+
+    def save(self):
+        """Save the tool paths. The key is not saved here: the caller starts TMDB with it and saves it once accepted."""
+        for tool in self.TOOLS:
+            set_setting(f'tools/{tool}', self.tool_edits[tool].text())
+
+
 class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
     #
     # Translate tmdb metadata info to official matroska tags.
@@ -632,7 +761,9 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
     def __init__(self):
         QtWidgets.QMainWindow.__init__(self)
         Ui_MainWindow.__init__(self)
-        self.current_path = os.getcwd() 
+        write_default_settings()
+        last_dir = get_setting('paths/last_open_dir')
+        self.current_path = last_dir if os.path.isdir(last_dir) else os.getcwd()
         # Set while the UI is being filled from a file, so the edit handlers don't treat it as a user edit.
         self.updating_display = False
         self.setupUi(self)
@@ -653,7 +784,11 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.actionSetApiKey = QtWidgets.QAction('Set TMDB API &Key...', self)
         self.actionSetApiKey.triggered.connect(lambda: self.prompt_api_key())
         self.menuFile.insertAction(self.actionQuit, self.actionSetApiKey)
+        self.actionSettings = QtWidgets.QAction('&Settings...', self)
+        self.actionSettings.triggered.connect(self.settings_dialog)
+        self.menuFile.insertAction(self.actionQuit, self.actionSettings)
         self.menuFile.insertSeparator(self.actionQuit)
+        self.restore_window_state()
 
         self.media_file_metadata_lookup_btn.setEnabled(False)
         key = load_api_key()
@@ -724,6 +859,29 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.entered_api_key = dialog.api_key()
         self.start_tmdb(self.entered_api_key)
         return True
+
+    def settings_dialog(self):
+        """Show the settings dialog. A changed TMDB key restarts TMDB with it, and is saved once TMDB accepts it."""
+        dialog = SettingsDialog(self)
+        if dialog.exec_() != QDialog.Accepted:
+            return False
+        dialog.save()
+        key = dialog.api_key()
+        if dialog.key_edit.isEnabled() and key and (key != load_api_key() or not self.tmdb):
+            self.entered_api_key = key
+            self.start_tmdb(key)
+        return True
+
+    def restore_window_state(self):
+        geometry = app_settings().value('window/geometry')
+        if geometry:
+            self.restoreGeometry(geometry)
+
+    def closeEvent(self, event):
+        settings = app_settings()
+        settings.setValue('window/geometry', self.saveGeometry())
+        settings.sync()
+        super().closeEvent(event)
 
     def tmdb_ready(self, result=None):
         if self.entered_api_key:
@@ -1149,7 +1307,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
     # Save the tags.
     #
     def run_mkvpropedit(self, mediafile, args):
-        cmd = ['mkvpropedit', '--gui-mode', str(mediafile.file)] + args
+        cmd = [tool_path('mkvpropedit'), '--gui-mode', str(mediafile.file)] + args
         try:
             result = subprocess.run(cmd, capture_output=True, text=True)
         except OSError as err:
@@ -1251,6 +1409,10 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
     def files_dialog(self):
         files, _ = QFileDialog.getOpenFileNames(self, 'Open Media files', self.current_path, 'Media Files (*.mkv *.mka)')
+        if not files:
+            return
+        self.current_path = os.path.dirname(os.path.abspath(files[0]))
+        set_setting('paths/last_open_dir', self.current_path)
         self.open_files(files)
 
 if __name__ == '__main__':
