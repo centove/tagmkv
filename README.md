@@ -2,8 +2,15 @@
 Tag a MKV file with global metadata
 # Requirements
 - python3
-- tmdbv3api
-- pyqt5
+- [mkvtoolnix](https://mkvtoolnix.download/) (`mkvextract` and `mkvpropedit` must be on your PATH)
+- The Python packages listed in [requirements.txt](requirements.txt) (PyQt5, tmdbv3api, lxml, xmltodict)
+
+## Install
+Install mkvtoolnix with your system package manager, for example `sudo apt install mkvtoolnix` on Debian/Ubuntu or `brew install mkvtoolnix` on macOS.
+
+Then install the Python packages:
+
+    pip install -r requirements.txt
 
 ##
 Setup
