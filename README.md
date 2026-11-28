@@ -27,3 +27,10 @@ point it at some MKV files and you can set the metadata as presented in the UI. 
 
 This works for me and my layout, feel free to modify and send pull requests for enhancements/fixes.
 
+
+## Tests
+The tests cover filename parsing and the tags written to the file. They need no display, no TMDB key and no
+mkvtoolnix: mkvextract and TMDB are stubbed, and Qt runs offscreen.
+
+    pip install -r requirements-dev.txt
+    pytest
