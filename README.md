@@ -20,7 +20,9 @@ Register an account: https://www.themoviedb.org/account/signup
 
 Check out the API documentation: https://developers.themoviedb.org/3/getting-started/introduction
 
-Put the key in the TMDB_API_KEY environment variable
+The first time tagmkv starts without a key it asks for one, and saves it once TMDB accepts it
+(in ~/.config/tagmkv/tagmkv.ini on Linux). You can change it later from File > Set TMDB API Key.
+If the TMDB_API_KEY environment variable is set, it is used instead of the saved key.
 
 cd into the tagmkv directory and run tagmkv.py 
 point it at some MKV files and you can set the metadata as presented in the UI. [CTRL+S] will save to the mkvfile.

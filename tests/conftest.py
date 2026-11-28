@@ -13,6 +13,15 @@ os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import tagmkv  # noqa: E402
+from PyQt5.QtCore import QSettings  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def isolated_settings(tmp_path, monkeypatch):
+    """Keep the tests away from the real TMDB key: no TMDB_API_KEY, and settings saved under tmp_path."""
+    monkeypatch.delenv('TMDB_API_KEY', raising=False)
+    QSettings.setPath(QSettings.IniFormat, QSettings.UserScope, str(tmp_path / 'config'))
+    return tmp_path / 'config'
 
 
 @pytest.fixture

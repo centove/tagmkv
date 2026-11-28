@@ -19,7 +19,7 @@ from PyQt5.uic import loadUi
 from PyQt5.QtWidgets import QApplication, QFileDialog, QListWidgetItem, QMessageBox, QDialog
 from PyQt5.QtGui import QColor, QStandardItemModel, QStandardItem
 from PyQt5.QtCore import ( Qt, QDate, QUrl, QModelIndex, QItemSelectionModel, QObject, pyqtSignal, QRunnable,
-                         pyqtSlot, QThreadPool)
+                         pyqtSlot, QThreadPool, QSettings, QTimer)
 from tmdbv3api import *
 from tmdbv3api.exceptions import TMDbException
 
@@ -548,6 +548,73 @@ class SearchResults(QDialog):
 # 
 # Main application
 #
+#
+# The TMDB API key. TMDB_API_KEY in the environment wins, otherwise the key saved from the key dialog is used. The
+# saved key lives in the user's config, ~/.config/tagmkv/tagmkv.ini on Linux.
+#
+API_KEY_ENV = 'TMDB_API_KEY'
+TMDB_API_SETTINGS_URL = 'https://www.themoviedb.org/settings/api'
+
+
+def app_settings():
+    return QSettings(QSettings.IniFormat, QSettings.UserScope, 'tagmkv', 'tagmkv')
+
+
+def load_api_key():
+    """The TMDB key from the environment or the saved settings, or None if there is none."""
+    key = os.environ.get(API_KEY_ENV, '').strip()
+    if key:
+        return key
+    key = app_settings().value('tmdb/api_key', '', type=str).strip()
+    return key or None
+
+
+def save_api_key(key):
+    settings = app_settings()
+    settings.setValue('tmdb/api_key', key)
+    settings.sync()
+
+
+def is_api_key_error(error):
+    """True when TMDB turned the request down because of the key, rather than for some other reason."""
+    return isinstance(error, TMDbException) and 'api key' in str(error).lower()
+
+
+class ApiKeyDialog(QDialog):
+    """Ask for the TMDB API key. `message` says why we are asking, for example that the last key was refused."""
+    def __init__(self, parent=None, message=None, key=''):
+        super().__init__(parent)
+        self.setWindowTitle('TMDB API key')
+        self.setMinimumWidth(440)
+        layout = QtWidgets.QVBoxLayout(self)
+        intro = QtWidgets.QLabel(
+            'tagmkv looks up titles on The Movie Database (TMDB) and needs an API key to do it. '
+            f'You can get one for free from your <a href="{TMDB_API_SETTINGS_URL}">TMDB account settings</a>.')
+        intro.setWordWrap(True)
+        intro.setOpenExternalLinks(True)
+        layout.addWidget(intro)
+        self.message = QtWidgets.QLabel(message or '')
+        self.message.setWordWrap(True)
+        self.message.setStyleSheet('color: #c62828')
+        self.message.setVisible(bool(message))
+        layout.addWidget(self.message)
+        self.key_edit = QtWidgets.QLineEdit(key)
+        self.key_edit.setPlaceholderText('API key (v3 auth)')
+        layout.addWidget(self.key_edit)
+        self.buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        layout.addWidget(self.buttons)
+        self.key_edit.textChanged.connect(self.update_ok)
+        self.update_ok()
+
+    def update_ok(self):
+        self.buttons.button(QtWidgets.QDialogButtonBox.Ok).setEnabled(bool(self.api_key()))
+
+    def api_key(self):
+        return self.key_edit.text().strip()
+
+
 class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
     #
     # Translate tmdb metadata info to official matroska tags.
@@ -580,12 +647,22 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.tmdb = None
         self.tv_genres = self.load_genres('tv_genres')
         self.movie_genres = self.load_genres('movie_genres')
+        # A key typed into the key dialog, saved once TMDB has accepted it.
+        self.entered_api_key = None
 
-        worker = Worker(self.setup_tmdb, progress_callback=None)
-        worker.signals.finished.connect(self.tmdb_complete)
-        self.threadpool.start(worker)
+        self.actionSetApiKey = QtWidgets.QAction('Set TMDB API &Key...', self)
+        self.actionSetApiKey.triggered.connect(lambda: self.prompt_api_key())
+        self.menuFile.insertAction(self.actionQuit, self.actionSetApiKey)
+        self.menuFile.insertSeparator(self.actionQuit)
 
         self.media_file_metadata_lookup_btn.setEnabled(False)
+        key = load_api_key()
+        if key:
+            self.start_tmdb(key)
+        else:
+            # Ask once the window is up, so the dialog has something to sit on.
+            QTimer.singleShot(0, lambda: self.prompt_api_key('No TMDB API key was found.'))
+
         self.media_file_tvshow_frame.setEnabled(False)
         self.media_file_media_types.setEnabled(False)
         ## Signal Connections
@@ -625,11 +702,54 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.media_file_crew_view.horizontalHeader().setSectionResizeMode(1)
         self.media_file_crew_view.horizontalHeader().setDefaultAlignment(QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter)
 
-    def setup_tmdb(self, progress_callback):
-        self.tmdb = TMDb()
-        self.tmdb.language = "en"
+    def start_tmdb(self, key):
+        """Start TMDB with `key` in a worker thread. tmdb_ready or tmdb_failed is called when it is done."""
+        self.media_file_metadata_lookup_btn.setEnabled(False)
+        self.statusbar.showMessage('Connecting to TMDB...')
+        worker = Worker(self.setup_tmdb, key, progress_callback=None)
+        worker.signals.result.connect(self.tmdb_ready)
+        worker.signals.error.connect(self.tmdb_failed)
+        self.threadpool.start(worker)
+
+    def prompt_api_key(self, message=None):
+        """
+        Ask for the TMDB key and start TMDB with it. Returns False if the dialog was cancelled, and lookups stay off
+        until a key is set from the File menu.
+        """
+        dialog = ApiKeyDialog(self, message, self.entered_api_key or '')
+        if dialog.exec_() != QDialog.Accepted or not dialog.api_key():
+            if not self.tmdb:
+                self.statusbar.showMessage('No TMDB API key, lookups are off. Set one from the File menu.')
+            return False
+        self.entered_api_key = dialog.api_key()
+        self.start_tmdb(self.entered_api_key)
+        return True
+
+    def tmdb_ready(self, result=None):
+        if self.entered_api_key:
+            save_api_key(self.entered_api_key)
+            self.entered_api_key = None
+        self.statusbar.clearMessage()
+        self.tmdb_complete()
+
+    def tmdb_failed(self, error):
+        exctype, value, trace = error
+        self.tmdb = None
+        self.media_file_metadata_lookup_btn.setEnabled(False)
+        if is_api_key_error(value):
+            self.prompt_api_key(f'TMDB did not accept the key: {value}')
+        else:
+            self.statusbar.showMessage('Could not connect to TMDB, lookups are off.')
+            QMessageBox.warning(self, 'TMDB', f'Could not connect to TMDB, lookups are off.\n\n{value}')
+
+    def setup_tmdb(self, key, progress_callback):
+        tmdb = TMDb()
+        tmdb.api_key = key
+        tmdb.language = "en"
         config = Configuration()
+        # The first request, so a bad key fails here, before self.tmdb is set and lookups think TMDB is up.
         self.tmdb_config = config.info()
+        self.tmdb = tmdb
         # Fetch the genre lists now that TMDB is up, on first run there is no cache yet.
         if not self.tv_genres:
             self.tv_genres = self.get_tv_genres()

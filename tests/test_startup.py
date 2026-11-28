@@ -39,6 +39,7 @@ def first_run(monkeypatch):
         def info(self):
             return {'images': {}}
 
+    monkeypatch.setenv('TMDB_API_KEY', 'test-key')
     monkeypatch.setattr(tagmkv, 'Worker', Worker)
     monkeypatch.setattr(tagmkv, 'TMDb', lambda: type('TMDb', (), {})())
     monkeypatch.setattr(tagmkv, 'Configuration', Configuration)
