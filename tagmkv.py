@@ -1074,8 +1074,14 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.setup_cast_model()
         self.setup_crew_model()
         self.threadpool = QThreadPool()
+        # Loads get a pool of their own, so one never waits behind a TMDB task (which can sit on a slow network)
+        # for a free thread, and run one at a time.
+        self.load_pool = QThreadPool()
+        self.load_pool.setMaxThreadCount(1)
         # Set while files are being opened in the background: cancels that load when set.
         self.load_cancel = None
+        # The running load's Worker, held until it has finished so its signals object stays alive.
+        self.load_worker = None
         # Paths asked for while a load was running, opened once it is done.
         self.pending_opens = []
         # TMDB starts in a worker thread. Until it is done there is no self.tmdb to look anything up with, so start
@@ -1286,7 +1292,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         settings.sync()
         # Stop a load, and give it a moment to finish the file it is on, so it doesn't outlive the window.
         if self.cancel_load():
-            self.threadpool.waitForDone(3000)
+            self.load_pool.waitForDone(3000)
         self.log_window.detach()
         super().closeEvent(event)
 
@@ -1790,8 +1796,11 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         return self.load_cancel is not None
 
     def open_files(self, files):
-        """Open files and folders in the background. Asked for while a load is running, they are opened after it."""
-        files = list(files or [])
+        """
+        Open files and folders in the background. Asked for while a load is running, they are opened after it. With
+        nothing to open (no paths, or only blank ones, as a desktop launcher can pass) no load is started at all.
+        """
+        files = [path for path in (files or []) if path and path.strip()]
         if not files:
             return
         if self.is_loading():
@@ -1801,8 +1810,9 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.start_load(files)
 
     def start_load(self, files):
+        log.debug("Starting background load of %d path(s)", len(files))
         self.load_cancel = threading.Event()
-        worker = Worker(load_media_files, files, progress_callback=True, cancelled=self.load_cancel.is_set)
+        self.load_worker = worker = Worker(load_media_files, files, progress_callback=True, cancelled=self.load_cancel.is_set)
         worker.signals.progress.connect(self.load_progress)
         worker.signals.result.connect(self.load_result)
         worker.signals.error.connect(self.load_failed)
@@ -1813,7 +1823,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.load_cancel_button.setEnabled(True)
         self.load_cancel_button.show()
         self.statusbar.showMessage('Looking for Matroska files...')
-        self.threadpool.start(worker)
+        self.load_pool.start(worker)
 
     def load_progress(self, progress):
         if progress[0] == 'found':
@@ -1844,7 +1854,9 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.statusbar.showMessage(f'Opening files failed: {value}', 10000)
 
     def load_finished(self):
+        log.debug("Background load finished")
         self.load_cancel = None
+        self.load_worker = None
         self.load_progress_bar.hide()
         self.load_cancel_button.hide()
         if self.pending_opens:
@@ -1891,7 +1903,8 @@ if __name__ == '__main__':
     app = QApplication(sys.argv)
     win = MainWindow(log_level=args.loglevel)
     win.show()
-    win.open_files(args.files)
+    if args.files:
+        win.open_files(args.files)
 
     sys.exit(app.exec())
 
