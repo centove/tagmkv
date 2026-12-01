@@ -32,10 +32,29 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 qt_creator_file = os.path.join(APP_DIR, "ui", "main_window.ui")
 Ui_MainWindow, QtBaseClass = uic.loadUiType(qt_creator_file)
 
+
+def standard_icon(*names):
+    """
+    The first icon found of `names`, so menus and buttons match the rest of the desktop. Each is either a freedesktop
+    icon naming spec name such as 'document-open', looked up in the icon theme, or a QStyle.StandardPixmap from Qt's own
+    built-in set, which is always there and so goes last as the fallback for a desktop with no theme or a sparse one.
+    When none is found the icon is empty and the item shows its text alone.
+    """
+    for name in names:
+        if isinstance(name, str):
+            if QtGui.QIcon.hasThemeIcon(name):
+                return QtGui.QIcon.fromTheme(name)
+        elif name is not None:
+            return QApplication.style().standardIcon(name)
+    return QtGui.QIcon()
+
+
+SP = QtWidgets.QStyle
+
 #
 # Logging. Everything tagmkv reports goes through the 'tagmkv' logger, which writes to the console (stderr) and, once
 # the main window is up, to its log window (View > Log). The level comes from logging/level in tagmkv.ini, set from
-# File > Settings, and --log on the command line overrides it for one run.
+# Edit > Preferences, and --log on the command line overrides it for one run.
 #
 log = logging.getLogger('tagmkv')
 LOG_LEVELS = ['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL']
@@ -112,9 +131,9 @@ class LogWindow(QtWidgets.QDockWidget):
         layout.addWidget(self.view)
         buttons = QtWidgets.QHBoxLayout()
         buttons.addStretch()
-        self.copy_button = QtWidgets.QPushButton('Copy')
+        self.copy_button = QtWidgets.QPushButton(standard_icon('edit-copy'), 'Copy')
         self.copy_button.clicked.connect(self.copy_all)
-        self.clear_button = QtWidgets.QPushButton('Clear')
+        self.clear_button = QtWidgets.QPushButton(standard_icon('edit-clear', SP.SP_DialogResetButton), 'Clear')
         self.clear_button.clicked.connect(self.view.clear)
         buttons.addWidget(self.copy_button)
         buttons.addWidget(self.clear_button)
@@ -704,7 +723,7 @@ def app_settings():
 
 
 # The settings kept in tagmkv.ini (~/.config/tagmkv/tagmkv.ini on Linux) and their defaults. The file can be edited by
-# hand while tagmkv is not running, or from File > Settings. tmdb/api_key is there too, see load_api_key.
+# hand while tagmkv is not running, or from Edit > Preferences. tmdb/api_key is there too, see load_api_key.
 SETTINGS_DEFAULTS = {
     # mkvtoolnix programs: a bare name is looked up on PATH, or give the full path to the program.
     'tools/mkvextract': 'mkvextract',
@@ -818,7 +837,8 @@ class SettingsDialog(QDialog):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle('Settings')
+        self.setWindowTitle('Preferences')
+        self.setWindowIcon(standard_icon('preferences-system', SP.SP_ComputerIcon))
         self.setMinimumWidth(520)
         layout = QtWidgets.QVBoxLayout(self)
 
@@ -828,7 +848,7 @@ class SettingsDialog(QDialog):
         for tool in self.TOOLS:
             edit = QtWidgets.QLineEdit(tool_path(tool))
             edit.setPlaceholderText(f'{tool} (looked up on PATH)')
-            browse = QtWidgets.QPushButton('Browse...')
+            browse = QtWidgets.QPushButton(standard_icon('document-open', SP.SP_DialogOpenButton), 'Browse...')
             browse.clicked.connect(lambda checked=False, tool=tool: self.browse_tool(tool))
             row = QtWidgets.QHBoxLayout()
             row.addWidget(edit)
@@ -946,13 +966,8 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         # A key typed into the key dialog, saved once TMDB has accepted it.
         self.entered_api_key = None
 
-        self.actionSetApiKey = QtWidgets.QAction('Set TMDB API &Key...', self)
-        self.actionSetApiKey.triggered.connect(lambda: self.prompt_api_key())
-        self.menuFile.insertAction(self.actionQuit, self.actionSetApiKey)
-        self.actionSettings = QtWidgets.QAction('&Settings...', self)
-        self.actionSettings.triggered.connect(self.settings_dialog)
-        self.menuFile.insertAction(self.actionQuit, self.actionSettings)
-        self.menuFile.insertSeparator(self.actionQuit)
+        self.setup_menus()
+        self.setup_icons()
         self.setup_log_window()
         self.restore_window_state()
 
@@ -1038,6 +1053,42 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             self.entered_api_key = key
             self.start_tmdb(key)
         return True
+
+    def setup_menus(self):
+        """
+        The menus added on top of the .ui file's File menu. Preferences goes in an Edit menu, last, with Ctrl+, as its
+        shortcut, as the freedesktop and GNOME conventions have it.
+        """
+        self.actionSetApiKey = QtWidgets.QAction('Set TMDB API &Key...', self)
+        self.actionSetApiKey.triggered.connect(lambda: self.prompt_api_key())
+        self.menuFile.insertAction(self.actionQuit, self.actionSetApiKey)
+        self.menuFile.insertSeparator(self.actionQuit)
+        self.menuEdit = self.menubar.addMenu('&Edit')
+        self.actionPreferences = QtWidgets.QAction('&Preferences...', self)
+        self.actionPreferences.setMenuRole(QtWidgets.QAction.PreferencesRole)
+        self.actionPreferences.setShortcut('Ctrl+,')
+        self.actionPreferences.triggered.connect(self.settings_dialog)
+        self.menuEdit.addAction(self.actionPreferences)
+
+    def setup_icons(self):
+        """Theme icons for the menu items and buttons, see standard_icon."""
+        icons = {
+            self.actionOpenFiles: ('document-open', SP.SP_DialogOpenButton),
+            self.actionSaveFile: ('document-save', SP.SP_DialogSaveButton),
+            self.actionSaveAllFiles: ('document-save-all', 'document-save', SP.SP_DialogSaveButton),
+            self.actionCloseFile: ('document-close', 'window-close', SP.SP_DialogCloseButton),
+            self.actionQuit: ('application-exit', SP.SP_DialogCloseButton),
+            self.actionSetApiKey: ('dialog-password',),
+            self.actionPreferences: ('preferences-system', SP.SP_ComputerIcon),
+            self.media_file_metadata_lookup_btn: ('system-search', 'edit-find', SP.SP_FileDialogContentsView),
+            self.media_file_add_cast_member: ('list-add',),
+            self.media_file_add_crew_member: ('list-add',),
+            self.media_file_remove_cast_member: ('list-remove', SP.SP_TrashIcon),
+            self.media_file_delete_crew_member: ('list-remove', SP.SP_TrashIcon),
+            self.media_file_reset_genre: ('edit-clear', SP.SP_DialogResetButton),
+        }
+        for item, names in icons.items():
+            item.setIcon(standard_icon(*names))
 
     def setup_log_window(self):
         """The log dock along the bottom, hidden until View > Log is ticked (F12)."""

@@ -1,6 +1,7 @@
 """
 The settings in tagmkv.ini: their defaults, the mkvtoolnix paths the app runs, the remembered Open folder and window
-size, and the File > Settings dialog. Uses Qt's offscreen platform and stubs TMDB, so no display or network is needed.
+size, and the Edit > Preferences dialog. Uses Qt's offscreen platform and stubs TMDB, so no display or network is
+needed.
 """
 import os
 import stat
@@ -268,13 +269,13 @@ def test_dialog_key_is_locked_by_the_environment(app, monkeypatch):
 
 def test_settings_menu_saves_tool_paths(window, settings_answer):
     win = window()
-    assert win.actionSettings in win.menuFile.actions()
+    assert win.actionPreferences in win.menuEdit.actions()
 
     def edit(d):
         d.tool_edits['mkvextract'].setText('/opt/mkvextract')
         d.tool_edits['mkvpropedit'].setText('')
     settings_answer.edit = edit
-    win.actionSettings.trigger()
+    win.actionPreferences.trigger()
     assert settings_answer.shown == 1
     assert tagmkv.tool_path('mkvextract') == '/opt/mkvextract'
     assert tagmkv.tool_path('mkvpropedit') == 'mkvpropedit'
@@ -283,7 +284,7 @@ def test_settings_menu_saves_tool_paths(window, settings_answer):
 def test_cancel_changes_nothing(window, settings_answer, tmdb):
     win = window()
     settings_answer.edit = None
-    win.actionSettings.trigger()
+    win.actionPreferences.trigger()
     assert tagmkv.tool_path('mkvextract') == 'mkvextract'
     assert tmdb.workers == []
 
@@ -296,7 +297,7 @@ def test_new_key_restarts_tmdb_and_is_saved_once_accepted(app, tmdb, settings_an
     assert win.tmdb is None
 
     settings_answer.edit = lambda d: d.key_edit.setText(GOOD_KEY)
-    win.actionSettings.trigger()
+    win.actionPreferences.trigger()
     assert tagmkv.load_api_key() == 'old-key'  # Not saved until TMDB takes it.
     tmdb.run()
     assert tmdb.keys[-1] == GOOD_KEY
@@ -308,5 +309,39 @@ def test_new_key_restarts_tmdb_and_is_saved_once_accepted(app, tmdb, settings_an
 def test_unchanged_key_does_not_restart_tmdb(window, settings_answer, tmdb):
     win = window()
     settings_answer.edit = lambda d: None
-    win.actionSettings.trigger()
+    win.actionPreferences.trigger()
     assert tmdb.workers == []
+
+
+def test_preferences_is_in_the_edit_menu(window):
+    win = window()
+    titles = [a.text() for a in win.menubar.actions()]
+    assert titles.index('&File') < titles.index('&Edit') < titles.index('&View')
+    assert win.actionPreferences in win.menuEdit.actions()
+    assert not [a for a in win.menuFile.actions() if 'Settings' in a.text() or 'Preferences' in a.text()]
+    assert win.actionPreferences.shortcut().toString() == 'Ctrl+,'
+
+
+def test_menu_items_and_buttons_have_icons(window):
+    """Qt's built-in icons stand in where there is no icon theme, as in the offscreen tests."""
+    win = window()
+    for item in (win.actionOpenFiles, win.actionSaveFile, win.actionSaveAllFiles, win.actionCloseFile,
+                 win.actionQuit, win.actionPreferences, win.media_file_metadata_lookup_btn,
+                 win.media_file_remove_cast_member, win.media_file_delete_crew_member, win.media_file_reset_genre,
+                 win.log_window.clear_button):
+        assert not item.icon().isNull(), item.objectName() or item.text()
+
+
+def test_standard_icon_prefers_the_theme_then_falls_back(app, monkeypatch):
+    from types import SimpleNamespace
+    from PyQt5.QtGui import QIcon
+    from PyQt5.QtWidgets import QStyle
+
+    class ThemeWithSaveOnly(QIcon):
+        hasThemeIcon = staticmethod(lambda name: name == 'document-save')
+        fromTheme = staticmethod(lambda name: f'theme:{name}')
+    monkeypatch.setattr(tagmkv, 'QtGui', SimpleNamespace(QIcon=ThemeWithSaveOnly))
+    assert tagmkv.standard_icon('document-save-all', 'document-save', QStyle.SP_DialogSaveButton) == \
+        'theme:document-save'
+    assert not tagmkv.standard_icon('list-add', QStyle.SP_TrashIcon).isNull()
+    assert tagmkv.standard_icon('list-add').isNull()
