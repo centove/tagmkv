@@ -1238,20 +1238,37 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
     def setup_scrolling_form(self):
         """
-        Put the form in a scroll area. When a dock (the log window) or a small screen leaves less room than the form
-        needs, it scrolls instead of being squeezed until its widgets overlap and the Lookup button drops out of view.
+        Put the form in a scroll area, with the Lookup button pinned below it. When a dock (the log window) or a small
+        screen leaves less room than the form needs, the form scrolls instead of being squeezed until its widgets
+        overlap, and the Lookup button stays in view at the bottom whatever the form is scrolled to.
         """
         form = self.takeCentralWidget()
         # The .ui file's fixed minimum would let the form shrink below what its layout needs. Without it the form
         # never gets smaller than its layout's minimum, and the scroll area makes up the difference.
         form.setMinimumSize(0, 0)
+        form_layout = form.layout()
+        form_layout.removeWidget(self.button_frame)
         self.form_scroll = QtWidgets.QScrollArea()
         self.form_scroll.setObjectName('formScroll')
         self.form_scroll.setWidgetResizable(True)
         self.form_scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
         self.form_scroll.setMinimumSize(*self.FORM_MIN_SIZE)
         self.form_scroll.setWidget(form)
-        self.setCentralWidget(self.form_scroll)
+
+        central = QtWidgets.QWidget()
+        central.setObjectName('formArea')
+        layout = QtWidgets.QVBoxLayout(central)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(self.form_scroll, 1)
+        buttons = QtWidgets.QHBoxLayout()
+        # Line the button up with the right edge of the form above it.
+        margins = form_layout.contentsMargins()
+        buttons.setContentsMargins(margins.left(), 0, margins.right(), margins.bottom())
+        buttons.addStretch()
+        buttons.addWidget(self.button_frame)
+        layout.addLayout(buttons)
+        self.setCentralWidget(central)
 
     def setup_log_window(self):
         """The log dock along the bottom, hidden until View > Log is ticked (F12)."""
