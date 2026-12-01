@@ -1238,7 +1238,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
     def setup_scrolling_form(self):
         """
-        Put the form in a scroll area, with the Lookup button pinned below it. When a dock (the log window) or a small
+        Put the form in a scroll area, with the Lookup button in an action bar pinned below it. When a dock (the log window) or a small
         screen leaves less room than the form needs, the form scrolls instead of being squeezed until its widgets
         overlap, and the Lookup button stays in view at the bottom whatever the form is scrolled to.
         """
@@ -1255,19 +1255,29 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.form_scroll.setMinimumSize(*self.FORM_MIN_SIZE)
         self.form_scroll.setWidget(form)
 
+        # The action bar: a row of buttons that act on the file as a whole, under the form and outside its scroll
+        # area. It is part of the central widget, so a dock in the bottom area (the log window) always sits below it.
+        self.action_bar = QtWidgets.QFrame()
+        self.action_bar.setObjectName('actionBar')
+        bar = QtWidgets.QHBoxLayout(self.action_bar)
+        # Line the buttons up with the right edge of the form above them.
+        margins = form_layout.contentsMargins()
+        bar.setContentsMargins(margins.left(), 4, margins.right(), 4)
+        bar.addStretch()
+        bar.addWidget(self.button_frame)
+
+        line = QtWidgets.QFrame()
+        line.setFrameShape(QtWidgets.QFrame.HLine)
+        line.setFrameShadow(QtWidgets.QFrame.Sunken)
+
         central = QtWidgets.QWidget()
         central.setObjectName('formArea')
         layout = QtWidgets.QVBoxLayout(central)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         layout.addWidget(self.form_scroll, 1)
-        buttons = QtWidgets.QHBoxLayout()
-        # Line the button up with the right edge of the form above it.
-        margins = form_layout.contentsMargins()
-        buttons.setContentsMargins(margins.left(), 0, margins.right(), margins.bottom())
-        buttons.addStretch()
-        buttons.addWidget(self.button_frame)
-        layout.addLayout(buttons)
+        layout.addWidget(line)
+        layout.addWidget(self.action_bar)
         self.setCentralWidget(central)
 
     def setup_log_window(self):

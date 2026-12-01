@@ -261,3 +261,16 @@ def test_lookup_stays_in_view_with_a_tall_saved_dock(window):
     assert again.log_window.isVisible()
     assert again.form_scroll.height() >= tagmkv.MainWindow.FORM_MIN_SIZE[1]
     assert lookup_in_view(again)
+
+
+def test_log_window_docks_below_the_action_bar(window):
+    win = window()
+    win.resize(935, 918)
+    win.show()
+    win.actionShowLog.trigger()
+    QApplication.processEvents()
+    bar = QtCore.QRect(win.action_bar.mapTo(win, QtCore.QPoint(0, 0)), win.action_bar.size())
+    button = QtCore.QRect(win.media_file_metadata_lookup_btn.mapTo(win, QtCore.QPoint(0, 0)),
+                          win.media_file_metadata_lookup_btn.size())
+    assert bar.contains(button)
+    assert win.log_window.geometry().top() >= bar.bottom()
