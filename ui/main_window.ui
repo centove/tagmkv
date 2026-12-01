@@ -62,10 +62,6 @@
          <property name="text">
           <string>Lookup</string>
          </property>
-         <property name="icon">
-          <iconset theme="search">
-           <normaloff>../../../.designer/backup</normaloff>../../../.designer/backup</iconset>
-         </property>
         </widget>
        </item>
       </layout>
@@ -482,7 +478,7 @@
    </property>
    <widget class="QMenu" name="menuFile">
     <property name="title">
-     <string>File</string>
+     <string>&amp;File</string>
     </property>
     <addaction name="actionOpenFiles"/>
     <addaction name="actionSaveFile"/>
@@ -495,10 +491,6 @@
   </widget>
   <widget class="QStatusBar" name="statusbar"/>
   <action name="actionOpenFiles">
-   <property name="icon">
-    <iconset>
-     <normaloff>../../../.designer/folder-open.png</normaloff>../../../.designer/folder-open.png</iconset>
-   </property>
    <property name="text">
     <string>Open</string>
    </property>
@@ -507,10 +499,6 @@
    </property>
   </action>
   <action name="actionSaveFile">
-   <property name="icon">
-    <iconset theme="document-save">
-     <normaloff>../../../.designer/backup</normaloff>../../../.designer/backup</iconset>
-   </property>
    <property name="text">
     <string>Save</string>
    </property>
@@ -532,10 +520,6 @@
    </property>
   </action>
   <action name="actionQuit">
-   <property name="icon">
-    <iconset theme="exit">
-     <normaloff>../../../.designer/backup</normaloff>../../../.designer/backup</iconset>
-   </property>
    <property name="text">
     <string>Quit</string>
    </property>

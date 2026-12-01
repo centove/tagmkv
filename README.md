@@ -26,7 +26,7 @@ If the TMDB_API_KEY environment variable is set, it is used instead of the saved
 
 ## Settings
 tagmkv keeps its settings in `tagmkv.ini` (`~/.config/tagmkv/tagmkv.ini` on Linux). Change them from
-File > Settings, or edit the file while tagmkv is not running. A blank value means the default.
+Edit > Preferences, or edit the file while tagmkv is not running. A blank value means the default.
 
     [tools]
     mkvextract=mkvextract      ; a name looked up on PATH, or the full path to the program
@@ -46,7 +46,7 @@ The window size and position, and whether the log window is open, are remembered
 ## Logging
 tagmkv logs what it does (files opened and saved, TMDB lookups, errors) to the console and to a log window you can
 open from View > Log (F12). The log window has Copy and Clear buttons. How much is logged comes from the `[logging]`
-level above, which you can also change in File > Settings. To override it for one run, start tagmkv with `--log`:
+level above, which you can also change in Edit > Preferences. To override it for one run, start tagmkv with `--log`:
 
     ./tagmkv.py --log debug
 
