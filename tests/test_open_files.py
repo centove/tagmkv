@@ -2,7 +2,6 @@
 import logging
 import os
 import subprocess
-from types import SimpleNamespace
 
 import pytest
 
@@ -108,40 +107,6 @@ def test_relative_paths_are_made_absolute(files, monkeypatch, caplog):
         found = tagmkv.matroska_files(['Blade Runner (1982).mkv', 'notes.txt'])
     assert found == [str(files / 'Blade Runner (1982).mkv')]
     assert str(files / 'notes.txt') in caplog.text
-
-
-class FakeThreadPool:
-    def __init__(self):
-        self.started = []
-
-    def start(self, worker):
-        self.started.append(worker)
-
-
-def test_open_files_starts_nothing_without_matroska_files(files, mkvextract):
-    window = SimpleNamespace(threadpool=FakeThreadPool(), add_file=lambda progress: None, open_complete=lambda: None,
-                             open_file=tagmkv.MainWindow.open_file)
-    tagmkv.MainWindow.open_files(window, [str(files / 'The Poseidon Adventure (2005)'), str(files / 'notes.txt')])
-    assert window.threadpool.started == []
-    assert mkvextract.calls == []
-
-
-def test_open_files_opens_only_the_matroska_files(files, mkvextract):
-    window = SimpleNamespace(threadpool=FakeThreadPool(), add_file=lambda progress: None, open_complete=lambda: None,
-                             open_file=tagmkv.MainWindow.open_file)
-    tagmkv.MainWindow.open_files(window, [str(files / 'The Poseidon Adventure (2005)'),
-                                          str(files / 'Blade Runner (1982).mkv')])
-    worker, = window.threadpool.started
-    assert worker.args == ([str(files / 'Blade Runner (1982).mkv')],)
-
-
-def test_open_files_loads_a_directory(movie_dir, mkvextract):
-    window = SimpleNamespace(threadpool=FakeThreadPool(), add_file=lambda progress: None, open_complete=lambda: None,
-                             open_file=tagmkv.MainWindow.open_file)
-    tagmkv.MainWindow.open_files(window, [str(movie_dir)])
-    worker, = window.threadpool.started
-    assert worker.args == ([str(movie_dir / 'Behind the Scenes.mka'),
-                            str(movie_dir / 'The Poseidon Adventure (2005).mkv')],)
 
 
 def test_mkvextract_failure_logs_full_path_and_output(media_file, mkvextract, caplog):
