@@ -778,6 +778,16 @@ def write_default_settings():
 EBML_MAGIC = b'\x1a\x45\xdf\xa3'
 
 
+# A folder named like a TV library: 'TV', 'TV Shows', 'tv_series', 'Television' and the like.
+TV_LIBRARY_RE = re.compile(r'^(tv|television)([ ._-]*(shows?|series|programs?))?$', re.IGNORECASE)
+
+
+def in_tv_library(path):
+    """Whether one of the folders above path is named like a TV library, see TV_LIBRARY_RE."""
+    parent = os.path.dirname(os.path.abspath(path))
+    return any(TV_LIBRARY_RE.match(name) for name in parent.split(os.sep) if name)
+
+
 def matroska_problem(path):
     """
     Why path can't be opened as a Matroska file, or None if it can. Checks the file starts with the EBML magic
@@ -1128,6 +1138,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             lambda date: self.media_file_edit_tag('DATE_RELEASED', date.toString('yyyy-MM-dd')))
         self.media_file_genre_tag.textEdited.connect(self.media_file_genre_tag_edited)
         self.actionOpenFiles.triggered.connect(self.files_dialog)
+        self.actionOpenFolder.triggered.connect(self.folder_dialog)
         self.actionSaveFile.triggered.connect(self.save_file)
         self.actionCloseFile.triggered.connect(self.close_file)
         self.actionQuit.triggered.connect(self.close)
@@ -1204,6 +1215,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         """Theme icons for the menu items and buttons, see standard_icon."""
         icons = {
             self.actionOpenFiles: ('document-open', SP.SP_DialogOpenButton),
+            self.actionOpenFolder: ('folder-open', 'document-open-folder', SP.SP_DirOpenIcon),
             self.actionSaveFile: ('document-save', SP.SP_DialogSaveButton),
             self.actionSaveAllFiles: ('document-save-all', 'document-save', SP.SP_DialogSaveButton),
             self.actionCloseFile: ('document-close', 'window-close', SP.SP_DialogCloseButton),
@@ -1915,6 +1927,21 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.current_path = os.path.dirname(os.path.abspath(files[0]))
         set_setting('paths/last_open_dir', self.current_path)
         self.open_files(files)
+
+    def folder_dialog(self):
+        """
+        Open the Matroska files in a folder, such as a season of a TV show. The folder goes to open_files like one given
+        on the command line, so it is searched in the background the same way. The dialog next starts in the folder
+        just opened, or, when it is inside a TV library (see in_tv_library), in the folder above it, where the show's
+        other seasons are.
+        """
+        folder = QFileDialog.getExistingDirectory(self, 'Open Folder', self.current_path)
+        if not folder:
+            return
+        folder = os.path.abspath(folder)
+        self.current_path = (os.path.dirname(folder) or folder) if in_tv_library(folder) else folder
+        set_setting('paths/last_open_dir', self.current_path)
+        self.open_files([folder])
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Tag Media files with metadata from the Internet.')
