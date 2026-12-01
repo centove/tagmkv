@@ -34,11 +34,12 @@ def test_load_reports_the_total_then_each_file(movie_dir, mkvextract):
     progress = Progress()
     result = tagmkv.load_media_files([str(movie_dir)], progress)
     assert result == (2, 2, False)
-    assert progress.events[0] == ('found', 2)
-    loaded = progress.events[1:]
-    assert [(event[0], event[1].file, event[2], event[3]) for event in loaded] == [
-        ('loaded', str(movie_dir / 'Behind the Scenes.mka'), 1, 2),
-        ('loaded', str(movie_dir / 'The Poseidon Adventure (2005).mkv'), 2, 2)]
+    first, second = str(movie_dir / 'Behind the Scenes.mka'), str(movie_dir / 'The Poseidon Adventure (2005).mkv')
+    events = [event if event[0] != 'loaded' else ('loaded', event[1].file, event[2], event[3])
+              for event in progress.events]
+    assert events == [('found', 2),
+                      ('examining', first, 1, 2), ('loaded', first, 1, 2),
+                      ('examining', second, 2, 2), ('loaded', second, 2, 2)]
 
 
 def test_load_stops_between_files_when_cancelled(movie_dir, mkvextract):
@@ -145,7 +146,8 @@ def test_files_arrive_on_the_gui_thread_from_a_real_worker(app, movie_dir, mkvex
     pool.waitForDone()
     assert done
     assert len(worked_in) == 2 and threading.main_thread() not in worked_in
-    assert len(slots_in) == 3 and set(slots_in) == {threading.main_thread()}
+    # found, then examining and loaded for each file.
+    assert len(slots_in) == 5 and set(slots_in) == {threading.main_thread()}
 
 
 def test_a_new_window_has_no_load_running(window, tmdb):
@@ -226,3 +228,48 @@ def test_a_busy_tmdb_task_does_not_hold_up_a_load(app, real_window, files, mkvex
     finally:
         release.set()
         win.threadpool.waitForDone()
+
+
+def test_status_bar_shows_the_file_being_examined(window, tmdb, movie_dir, mkvextract, monkeypatch):
+    win = window()
+    shown = []
+    real_init = tagmkv.MediaFile.__init__
+
+    def init(self, file):
+        # What the status bar says while this file's tags are read.
+        shown.append((win.load_file_label.text(), win.load_file_label.isHidden()))
+        real_init(self, file)
+
+    monkeypatch.setattr(tagmkv.MediaFile, '__init__', init)
+    win.open_files([str(movie_dir)])
+    tmdb.run()
+    assert shown == [('Examining Behind the Scenes.mka', False),
+                     ('Examining The Poseidon Adventure (2005).mkv', False)]
+    # Cleared and hidden once the load is done.
+    assert win.load_file_label.text() == '' and win.load_file_label.isHidden()
+
+
+def test_examining_shows_the_name_without_the_folder(window, tmdb):
+    win = window()
+    win.show_examining('/media/storage/Videos/Movies/B/Blade Runner (1982).mkv')
+    assert win.load_file_label.text() == 'Examining Blade Runner (1982).mkv'
+    assert win.load_file_label.toolTip() == '/media/storage/Videos/Movies/B/Blade Runner (1982).mkv'
+
+
+def test_a_long_name_is_shortened_to_fit(window, tmdb):
+    win = window()
+    name = 'A Very Long Movie Title ' * 20 + '(1999).mkv'
+    win.show_examining('/media/' + name)
+    text = win.load_file_label.text()
+    assert text.startswith('Examining') and text.endswith('.mkv') and '\u2026' in text
+    assert win.load_file_label.fontMetrics().horizontalAdvance(text) <= win.load_file_label.maximumWidth()
+
+
+def test_examining_label_is_cleared_when_cancelled(window, tmdb, movie_dir, mkvextract):
+    win = window()
+    win.open_files([str(movie_dir)])
+    win.load_progress(('examining', str(movie_dir / 'Behind the Scenes.mka'), 1, 2))
+    assert not win.load_file_label.isHidden()
+    win.cancel_load()
+    tmdb.run()
+    assert win.load_file_label.text() == '' and win.load_file_label.isHidden()

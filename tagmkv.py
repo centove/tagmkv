@@ -856,6 +856,7 @@ def load_media_files(paths, progress_callback, cancelled=never_cancelled):
     Find the Matroska files in `paths` (see matroska_files) and read each one's tags, for running in a Worker so the
     window stays responsive. Reports through `progress_callback.emit` (the Worker's progress signal):
         ('found', total)                     once the files to open are known
+        ('examining', path, count, total)    as reading each file's tags starts
         ('loaded', mediafile, count, total)  as each file is read, so it can be listed right away
     Checks `cancelled` between files and stops when it returns True. Returns (loaded, total, was_cancelled).
     """
@@ -870,6 +871,7 @@ def load_media_files(paths, progress_callback, cancelled=never_cancelled):
         if cancelled():
             log.info("Opening cancelled after %d of %d file(s)", loaded, total)
             return loaded, total, True
+        progress_callback.emit(('examining', file, loaded + 1, total))
         mediafile = MediaFile(file)
         loaded += 1
         progress_callback.emit(('loaded', mediafile, loaded, total))
@@ -1259,7 +1261,13 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             self.resizeDocks([self.log_window], [self.LOG_DOCK_HEIGHT], Qt.Vertical)
 
     def setup_load_progress(self):
-        """A progress bar and Cancel button at the right of the status bar, shown only while files are opening."""
+        """
+        The file being examined, a progress bar and a Cancel button at the right of the status bar, shown only while
+        files are opening.
+        """
+        self.load_file_label = QtWidgets.QLabel()
+        self.load_file_label.setMinimumWidth(100)
+        self.load_file_label.setMaximumWidth(400)
         self.load_progress_bar = QtWidgets.QProgressBar()
         self.load_progress_bar.setMaximumWidth(200)
         self.load_progress_bar.setFormat('%v of %m')
@@ -1270,8 +1278,10 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.load_cancel_button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
         self.load_cancel_button.setAutoRaise(True)
         self.load_cancel_button.clicked.connect(self.cancel_load)
+        self.statusbar.addPermanentWidget(self.load_file_label)
         self.statusbar.addPermanentWidget(self.load_progress_bar)
         self.statusbar.addPermanentWidget(self.load_cancel_button)
+        self.load_file_label.hide()
         self.load_progress_bar.hide()
         self.load_cancel_button.hide()
 
@@ -1831,6 +1841,8 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             self.load_progress_bar.setRange(0, max(total, 1))
             self.load_progress_bar.setValue(0)
             self.statusbar.showMessage(f'Opening {total} file(s)...')
+        elif progress[0] == 'examining':
+            self.show_examining(progress[1])
         elif progress[0] == 'loaded':
             mediafile, count, total = progress[1:]
             log.debug("Opened file #%d: %s", count, mediafile.file)
@@ -1838,6 +1850,14 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             self.load_progress_bar.setValue(count)
             # Show the first file straight away, so it can be worked on while the rest load.
             self.open_complete()
+
+    def show_examining(self, path):
+        """Show 'Examining <file name>' (no folder) in the status bar, shortened in the middle if it doesn't fit."""
+        text = f'Examining {os.path.basename(path)}'
+        metrics = self.load_file_label.fontMetrics()
+        self.load_file_label.setText(metrics.elidedText(text, Qt.ElideMiddle, self.load_file_label.maximumWidth()))
+        self.load_file_label.setToolTip(path)
+        self.load_file_label.show()
 
     def load_result(self, result):
         loaded, total, cancelled = result
@@ -1857,6 +1877,9 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         log.debug("Background load finished")
         self.load_cancel = None
         self.load_worker = None
+        self.load_file_label.clear()
+        self.load_file_label.setToolTip('')
+        self.load_file_label.hide()
         self.load_progress_bar.hide()
         self.load_cancel_button.hide()
         if self.pending_opens:
