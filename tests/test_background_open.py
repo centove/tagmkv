@@ -243,8 +243,11 @@ def test_status_bar_shows_the_file_being_examined(window, tmdb, movie_dir, mkvex
     monkeypatch.setattr(tagmkv.MediaFile, '__init__', init)
     win.open_files([str(movie_dir)])
     tmdb.run()
-    assert shown == [('Examining Behind the Scenes.mka', False),
-                     ('Examining The Poseidon Adventure (2005).mkv', False)]
+    # The label shortens a name that is too wide for it, and how wide a name is depends on the fonts installed.
+    label = win.load_file_label
+    fit = lambda text: label.fontMetrics().elidedText(text, tagmkv.Qt.ElideMiddle, label.maximumWidth())
+    assert shown == [(fit('Examining Behind the Scenes.mka'), False),
+                     (fit('Examining The Poseidon Adventure (2005).mkv'), False)]
     # Cleared and hidden once the load is done.
     assert win.load_file_label.text() == '' and win.load_file_label.isHidden()
 
