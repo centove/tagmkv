@@ -14,6 +14,8 @@ import tempfile
 import shutil
 import xmltodict
 import argparse, traceback
+import html
+import logging
 import lxml.etree as ET
 from PyQt5 import QtCore, QtGui, QtWidgets, uic
 from PyQt5.uic import loadUi
@@ -25,12 +27,122 @@ from PyQt5.QtCore import ( Qt, QDate, QUrl, QModelIndex, QItemSelectionModel, QO
 from tmdbv3api import *
 from tmdbv3api.exceptions import TMDbException
 
-import pprint
-
 # Where tagmkv.py lives, so the UI files and genre caches are found wherever it is run or imported from.
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 qt_creator_file = os.path.join(APP_DIR, "ui", "main_window.ui")
 Ui_MainWindow, QtBaseClass = uic.loadUiType(qt_creator_file)
+
+#
+# Logging. Everything tagmkv reports goes through the 'tagmkv' logger, which writes to the console (stderr) and, once
+# the main window is up, to its log window (View > Log). The level comes from logging/level in tagmkv.ini, set from
+# File > Settings, and --log on the command line overrides it for one run.
+#
+log = logging.getLogger('tagmkv')
+LOG_LEVELS = ['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL']
+DEFAULT_LOG_LEVEL = 'INFO'
+LOG_FORMAT = '%(asctime)s %(levelname)-8s %(message)s'
+LOG_DATE_FORMAT = '%H:%M:%S'
+
+
+def parse_log_level(name, default=DEFAULT_LOG_LEVEL):
+    """The logging level for a name such as 'debug' or 'WARNING', or `default` when the name is not a level."""
+    name = (name or '').strip().upper()
+    return name if name in LOG_LEVELS else default
+
+
+def set_log_level(name):
+    """Set the level of the tagmkv logger, and so of the console and the log window, by name."""
+    level = parse_log_level(name)
+    log.setLevel(level)
+    return level
+
+
+def setup_console_logging(level=DEFAULT_LOG_LEVEL, stream=None):
+    """Send tagmkv's log to the console (stderr by default). Calling it again only changes the level."""
+    if not any(getattr(handler, 'tagmkv_console', False) for handler in log.handlers):
+        handler = logging.StreamHandler(stream)
+        handler.tagmkv_console = True
+        handler.setFormatter(logging.Formatter(LOG_FORMAT, LOG_DATE_FORMAT))
+        log.addHandler(handler)
+    # The app's handlers show tagmkv's records, the root logger does not need to see them twice.
+    log.propagate = False
+    return set_log_level(level)
+
+
+class QtLogHandler(logging.Handler):
+    """
+    A logging handler that hands each formatted record to Qt as a signal. Records can come from worker threads, the
+    signal carries them over to the GUI thread, so the log window is only ever touched from there.
+    """
+    class Emitter(QObject):
+        record = pyqtSignal(str, int)   # formatted message, levelno
+
+    def __init__(self):
+        super().__init__()
+        self.emitter = self.Emitter()
+        self.setFormatter(logging.Formatter(LOG_FORMAT, LOG_DATE_FORMAT))
+
+    def emit(self, record):
+        try:
+            self.emitter.record.emit(self.format(record), record.levelno)
+        except RuntimeError:
+            # The window went away and took the emitter with it; nothing left to show the record in.
+            pass
+        except Exception:
+            self.handleError(record)
+
+
+class LogWindow(QtWidgets.QDockWidget):
+    """A dock showing tagmkv's log, coloured by level, with buttons to copy or clear it."""
+    MAX_LINES = 5000
+    COLOURS = {logging.DEBUG: '#757575', logging.WARNING: '#e65100', logging.ERROR: '#c62828',
+               logging.CRITICAL: '#c62828'}
+
+    def __init__(self, parent=None):
+        super().__init__('Log', parent)
+        self.setObjectName('logDock')
+        body = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(body)
+        layout.setContentsMargins(2, 2, 2, 2)
+        self.view = QtWidgets.QPlainTextEdit()
+        self.view.setReadOnly(True)
+        self.view.setMaximumBlockCount(self.MAX_LINES)
+        self.view.setLineWrapMode(QtWidgets.QPlainTextEdit.NoWrap)
+        self.view.setFont(QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.FixedFont))
+        layout.addWidget(self.view)
+        buttons = QtWidgets.QHBoxLayout()
+        buttons.addStretch()
+        self.copy_button = QtWidgets.QPushButton('Copy')
+        self.copy_button.clicked.connect(self.copy_all)
+        self.clear_button = QtWidgets.QPushButton('Clear')
+        self.clear_button.clicked.connect(self.view.clear)
+        buttons.addWidget(self.copy_button)
+        buttons.addWidget(self.clear_button)
+        layout.addLayout(buttons)
+        self.setWidget(body)
+
+        self.handler = QtLogHandler()
+        self.handler.emitter.record.connect(self.append)
+        log.addHandler(self.handler)
+
+    def append(self, message, levelno):
+        colour = self.COLOURS.get(levelno)
+        text = html.escape(message).replace('\n', '<br>')
+        if colour:
+            text = f'<span style="color:{colour}">{text}</span>'
+        self.view.appendHtml(f'<span style="white-space:pre">{text}</span>')
+
+    def text(self):
+        return self.view.toPlainText()
+
+    def copy_all(self):
+        QApplication.clipboard().setText(self.text())
+
+    def detach(self):
+        """Stop receiving records, before the window goes away."""
+        log.removeHandler(self.handler)
+        self.handler.close()
+
 '''
 Thread support
 '''
@@ -86,7 +198,7 @@ class Worker(QRunnable):
         if self.kwargs['progress_callback']:
             self.kwargs['progress_callback'] = self.signals.progress
         else:
-            print ("No progress callback")
+            log.debug("Worker %s has no progress callback", getattr(fn, '__name__', fn))
 
 
     @pyqtSlot()
@@ -99,7 +211,7 @@ class Worker(QRunnable):
         try:
             result = self.fn(*self.args, **self.kwargs)
         except:
-            traceback.print_exc()
+            log.exception("Error in background task %s", getattr(self.fn, '__name__', self.fn))
             exctype, value = sys.exc_info()[:2]
             self.signals.error.emit((exctype, value, traceback.format_exc()))
         else:
@@ -267,12 +379,12 @@ class MediaFile():
                 subprocess.run([tool_path('mkvextract'), self.file, 'tags', '--global-tags', temp_file],
                                text = True, check = True, capture_output = True)
             except (subprocess.CalledProcessError, OSError) as Err:
-                print (f"Error encountered {Err}")
+                log.warning("Could not read tags from %s: %s", self.file, Err)
                 return
             try:
                 root = ET.parse(temp_file).getroot()
             except ET.XMLSyntaxError:
-                print (f"No tag data in {self.file}")
+                log.info("No tag data in %s", self.file)
                 return
         finally:
             os.remove(temp_file)
@@ -599,6 +711,8 @@ SETTINGS_DEFAULTS = {
     'tools/mkvpropedit': 'mkvpropedit',
     # The folder the Open dialog starts in, remembered from the last time files were opened.
     'paths/last_open_dir': '',
+    # How much goes to the console and the log window: DEBUG, INFO, WARNING, ERROR or CRITICAL.
+    'logging/level': DEFAULT_LOG_LEVEL,
 }
 
 
@@ -741,6 +855,17 @@ class SettingsDialog(QDialog):
             form.addRow('', note)
         layout.addWidget(tmdb)
 
+        logging_box = QtWidgets.QGroupBox('Logging')
+        form = QtWidgets.QFormLayout(logging_box)
+        self.log_level = QtWidgets.QComboBox()
+        self.log_level.addItems(LOG_LEVELS)
+        self.log_level.setCurrentText(parse_log_level(get_setting('logging/level')))
+        form.addRow('Log level:', self.log_level)
+        note = QtWidgets.QLabel('How much is shown in the log window (View > Log) and on the console.')
+        note.setWordWrap(True)
+        form.addRow('', note)
+        layout.addWidget(logging_box)
+
         self.buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
         self.buttons.accepted.connect(self.accept)
         self.buttons.rejected.connect(self.reject)
@@ -769,9 +894,17 @@ class SettingsDialog(QDialog):
         return self.key_edit.text().strip()
 
     def save(self):
-        """Save the tool paths. The key is not saved here: the caller starts TMDB with it and saves it once accepted."""
+        """
+        Save the tool paths and the log level, and switch to the new level. The key is not saved here: the caller starts
+        TMDB with it and saves it once accepted.
+        """
         for tool in self.TOOLS:
             set_setting(f'tools/{tool}', self.tool_edits[tool].text())
+        level = self.log_level.currentText()
+        if level != parse_log_level(get_setting('logging/level')):
+            log.info("Log level set to %s", level)
+        set_setting('logging/level', level)
+        set_log_level(level)
 
 
 class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
@@ -788,10 +921,12 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
                              'Art Direction': 'ART_DIRECTOR', 'Production Design': 'PRODUCTION_DESIGNER',
                              'Costume Design': 'COSTUME_DESIGNER', 'Choreographer': 'CHOREOGRAPHER',
                              'Sound Engineer': 'SOUND_ENGINEER'})
-    def __init__(self):
+    def __init__(self, log_level=None):
+        '''`log_level` (a name such as 'DEBUG') overrides logging/level from the settings for this run.'''
         QtWidgets.QMainWindow.__init__(self)
         Ui_MainWindow.__init__(self)
         write_default_settings()
+        set_log_level(log_level or get_setting('logging/level'))
         last_dir = get_setting('paths/last_open_dir')
         self.current_path = last_dir if os.path.isdir(last_dir) else os.getcwd()
         # Set while the UI is being filled from a file, so the edit handlers don't treat it as a user edit.
@@ -818,6 +953,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.actionSettings.triggered.connect(self.settings_dialog)
         self.menuFile.insertAction(self.actionQuit, self.actionSettings)
         self.menuFile.insertSeparator(self.actionQuit)
+        self.setup_log_window()
         self.restore_window_state()
 
         self.media_file_metadata_lookup_btn.setEnabled(False)
@@ -869,6 +1005,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
     def start_tmdb(self, key):
         """Start TMDB with `key` in a worker thread. tmdb_ready or tmdb_failed is called when it is done."""
+        log.info("Connecting to TMDB")
         self.media_file_metadata_lookup_btn.setEnabled(False)
         self.statusbar.showMessage('Connecting to TMDB...')
         worker = Worker(self.setup_tmdb, key, progress_callback=None)
@@ -902,15 +1039,33 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             self.start_tmdb(key)
         return True
 
+    def setup_log_window(self):
+        """The log dock along the bottom, hidden until View > Log is ticked (F12)."""
+        self.log_window = LogWindow(self)
+        self.addDockWidget(Qt.BottomDockWidgetArea, self.log_window)
+        self.log_window.hide()
+        self.menuView = self.menubar.addMenu('&View')
+        self.actionShowLog = self.log_window.toggleViewAction()
+        self.actionShowLog.setText('&Log')
+        self.actionShowLog.setShortcut('F12')
+        self.menuView.addAction(self.actionShowLog)
+
     def restore_window_state(self):
-        geometry = app_settings().value('window/geometry')
+        settings = app_settings()
+        geometry = settings.value('window/geometry')
         if geometry:
             self.restoreGeometry(geometry)
+        # Docks: whether the log window is open, and where.
+        state = settings.value('window/state')
+        if state:
+            self.restoreState(state)
 
     def closeEvent(self, event):
         settings = app_settings()
         settings.setValue('window/geometry', self.saveGeometry())
+        settings.setValue('window/state', self.saveState())
         settings.sync()
+        self.log_window.detach()
         super().closeEvent(event)
 
     def tmdb_ready(self, result=None):
@@ -922,6 +1077,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
     def tmdb_failed(self, error):
         exctype, value, trace = error
+        log.error("Could not connect to TMDB: %s", value)
         self.tmdb = None
         self.media_file_metadata_lookup_btn.setEnabled(False)
         if is_api_key_error(value):
@@ -945,7 +1101,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             self.movie_genres = self.get_movie_genres()
 
     def tmdb_complete(self):
-        print ("tmdb initialized, enable lookups")
+        log.info("TMDB connected, lookups enabled")
         self.media_file_metadata_lookup_btn.setEnabled(True)
         # A file opened before the genres arrived was shown with an empty genre list.
         mediafile = self.current_media_file()
@@ -959,7 +1115,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
     def get_tv_genres(self):
         genres = self.load_genres('tv_genres')
         if genres:
-            print ("Loaded cached tv genres")
+            log.debug("Loaded cached TV genres")
             return genres
         else:
             if self.tmdb:
@@ -972,7 +1128,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
     def get_movie_genres(self):
         genres = self.load_genres('movie_genres')
         if genres:
-            print ("Loaded cached movies generes")
+            log.debug("Loaded cached movie genres")
             return genres
         else:
             if self.tmdb:            
@@ -1138,13 +1294,12 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
     def media_file_fill_crew_tags(self, file, crew):
         crew_tags = []
         for crew_member in crew:
-            print (f"{crew_member['job']} - {crew_member['name']}")
             if crew_member['job'] in self.tmdb_to_matroska:
                 job = self.tmdb_to_matroska[crew_member['job']]
             else:
                 # Not an official tag, crew_tag_name() marks it with a leading '_'.
                 job = crew_tag_name(crew_member['job'])
-            print (f"{crew_member['job']} -> {job}")
+            log.debug("Crew %s (%s) -> %s", crew_member['name'], crew_member['job'], job)
             crew_tags.append({'job': job, 'person': crew_member['name']})
         return crew_tags
 
@@ -1170,7 +1325,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         tags['crew'] = self.media_file_fill_crew_tags(file, episode_details['credits']['crew'])
         file.changes = True
         self.update_metadata_display(file.metadata)
-        print ("Allow more lookups.")
+        log.debug("Lookup finished, lookups enabled")
         self.media_file_metadata_lookup_btn.setEnabled(True)
 
     def media_file_fill_movie_tags(self, movie):
@@ -1191,14 +1346,14 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         tags['crew'] = self.media_file_fill_crew_tags(file, movie['credits']['crew'])
         file.changes = True
         self.update_metadata_display(file.metadata)
-        print ("Allow more lookups.")
+        log.debug("Lookup finished, lookups enabled")
         self.media_file_metadata_lookup_btn.setEnabled(True)
 
     #
     # Metadata searchs/functions
     #
     def media_file_lookup_tvshow(self):
-        print ("Disable lookups")
+        log.debug("TV lookup started, lookups disabled")
         self.media_file_metadata_lookup_btn.setEnabled(False)
         term = self.media_file_tvshow.text()
         if term:
@@ -1221,7 +1376,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.media_file_fill_show_tags(show)
 
     def media_file_lookup_movie(self):
-        print ("Disable lookups?")
+        log.debug("Movie lookup started, lookups disabled")
         self.media_file_metadata_lookup_btn.setEnabled(False)
         term = self.media_file_title.text()
         if term:
@@ -1229,7 +1384,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             try:
                 results = search.movies(term, adult = True)
             except TMDbException:
-                print ("Movie not found")
+                log.warning("No movie found for %r", term)
                 return
             if results['total_results'] == 1:
                 movie = Movie()
@@ -1248,7 +1403,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.media_file_fill_movie_tags(details)
 
     def search_dialog_cancel(self):
-        print ("Dialog cancelled")
+        log.debug("Search results dialog cancelled")
         self.media_file_metadata_lookup_btn.setEnabled(True)
 
 #
@@ -1324,7 +1479,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
     def media_file_metadata_lookup (self):
         media_type_name = self.media_file_media_types.currentText()
         media_type = self.media_file_media_types.itemData(self.media_file_media_types.currentIndex())
-        print ("Disable additional lookups")
+        log.debug("Metadata lookup for %s", media_type_name)
         self.media_file_metadata_lookup_btn.setEnabled(False)
         if media_type == 10:
             self.media_file_lookup_tvshow()
@@ -1352,7 +1507,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         Write the global tags and the segment title to the file. Returns True on success; on failure the file keeps
         its unsaved state and the user is shown the mkvpropedit output.
         '''
-        print (f"Save file {mediafile.file}")
+        log.info("Saving tags to %s", mediafile.file)
         xml = mediafile.GenerateXML()
         fd, tmp_file = tempfile.mkstemp(suffix='.xml')
         try:
@@ -1361,15 +1516,15 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
                 f.write(xml)
             ok, output = self.run_mkvpropedit(mediafile, ['--tags', 'global:' + tmp_file])
             if ok:
-                print (f"Tags written: {output}")
+                log.debug("Tags written: %s", output)
                 ok, output = self.run_mkvpropedit(mediafile, ['--edit', 'info', '--set',
                                                               f"title={mediafile.metadata['tags'].get('title', '')}"])
                 if ok:
-                    print (f"Title set: {output}")
+                    log.debug("Title set: %s", output)
         finally:
             os.remove(tmp_file)
         if not ok:
-            print (f"ERROR: {mediafile.file} not saved: {output}")
+            log.error("%s not saved: %s", mediafile.file, output)
             QMessageBox.warning(self, "Save failed",
                                 f"Tags for {os.path.basename(mediafile.file)} were not saved.\n\n{output}",
                                 QMessageBox.Ok)
@@ -1407,7 +1562,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
     def open_file(self, files, progress_callback):
         file_count = len(files)
-        print (f"Open {file_count} files")
+        log.info("Opening %d file(s)", file_count)
         count = 1
         for file in files:
             mediafile = MediaFile(file)
@@ -1417,7 +1572,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
     def add_file(self, progress):
         mediafile, count = progress
-        print (f"open file #{count}")
+        log.debug("Opened file #%d: %s", count, mediafile.file)
         self.model.mediafiles.append(mediafile)
         self.model.layoutChanged.emit()
 
@@ -1432,6 +1587,8 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.media_file_view.selectionModel().setCurrentIndex(index,QItemSelectionModel.SelectCurrent)
 
     def open_files (self, files):
+        if not files:
+            return
         worker = Worker(self.open_file, files, progress_callback=self.add_file)
         worker.signals.finished.connect(self.open_complete)
         worker.signals.progress.connect(self.add_file)
@@ -1447,12 +1604,13 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Tag Media files with metadata from the Internet.')
-    parser.add_argument('--log', type=str, dest='loglevel', default="INFO")
+    parser.add_argument('--log', type=str.upper, dest='loglevel', choices=LOG_LEVELS, default=None,
+                        help='log level for this run, overriding logging/level in the settings')
     parser.add_argument('files', nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    setup_console_logging(args.loglevel or get_setting('logging/level'))
     app = QApplication(sys.argv)
-    win = MainWindow()
-    #win.setLogLevel(args.loglevel)
+    win = MainWindow(log_level=args.loglevel)
     win.show()
     win.open_files(args.files)
 

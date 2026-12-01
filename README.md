@@ -38,7 +38,17 @@ File > Settings, or edit the file while tagmkv is not running. A blank value mea
     [tmdb]
     api_key=...                 ; overridden by the TMDB_API_KEY environment variable
 
-The window size and position are remembered there too.
+    [logging]
+    level=INFO                  ; DEBUG, INFO, WARNING, ERROR or CRITICAL
+
+The window size and position, and whether the log window is open, are remembered there too.
+
+## Logging
+tagmkv logs what it does (files opened and saved, TMDB lookups, errors) to the console and to a log window you can
+open from View > Log (F12). The log window has Copy and Clear buttons. How much is logged comes from the `[logging]`
+level above, which you can also change in File > Settings. To override it for one run, start tagmkv with `--log`:
+
+    ./tagmkv.py --log debug
 
 cd into the tagmkv directory and run tagmkv.py 
 point it at some MKV files and you can set the metadata as presented in the UI. [CTRL+S] will save to the mkvfile.
