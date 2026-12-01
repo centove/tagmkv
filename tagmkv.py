@@ -397,8 +397,14 @@ class MediaFile():
             try:
                 subprocess.run([tool_path('mkvextract'), self.file, 'tags', '--global-tags', temp_file],
                                text = True, check = True, capture_output = True)
-            except (subprocess.CalledProcessError, OSError) as Err:
-                log.warning("Could not read tags from %s: %s", self.file, Err)
+            except subprocess.CalledProcessError as err:
+                # mkvextract reports its errors on stdout, so show both streams.
+                output = ((err.stdout or '') + (err.stderr or '')).strip()
+                log.warning("Could not read tags from %s: mkvextract exited with status %d%s", self.file,
+                            err.returncode, f": {output}" if output else '')
+                return
+            except OSError as err:
+                log.warning("Could not read tags from %s: %s", self.file, err)
                 return
             try:
                 root = ET.parse(temp_file).getroot()
@@ -758,6 +764,41 @@ def write_default_settings():
         if not settings.contains(name):
             settings.setValue(name, default)
     settings.sync()
+
+
+# Every Matroska (and WebM) file starts with the EBML header ID.
+EBML_MAGIC = b'\x1a\x45\xdf\xa3'
+
+
+def matroska_problem(path):
+    """
+    Why path can't be opened as a Matroska file, or None if it can. Checks the file starts with the EBML magic
+    bytes rather than trusting the extension, so directories and other files are caught before mkvextract runs.
+    """
+    if os.path.isdir(path):
+        return "it is a directory"
+    if not os.path.exists(path):
+        return "it does not exist"
+    try:
+        with open(path, 'rb') as f:
+            head = f.read(len(EBML_MAGIC))
+    except OSError as err:
+        return f"it could not be read ({err.strerror or err})"
+    if head != EBML_MAGIC:
+        return "it is not a Matroska file"
+    return None
+
+
+def matroska_files(paths):
+    """The paths that are Matroska files, made absolute, logging a warning with the full path for each one skipped."""
+    found = []
+    for path in paths:
+        problem = matroska_problem(path)
+        if problem:
+            log.warning("Skipping %s: %s", os.path.abspath(path), problem)
+        else:
+            found.append(os.path.abspath(path))
+    return found
 
 
 def tool_path(tool):
@@ -1668,6 +1709,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.media_file_view.selectionModel().setCurrentIndex(index,QItemSelectionModel.SelectCurrent)
 
     def open_files (self, files):
+        files = matroska_files(files or [])
         if not files:
             return
         worker = Worker(self.open_file, files, progress_callback=self.add_file)
