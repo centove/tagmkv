@@ -953,6 +953,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.actionSettings.triggered.connect(self.settings_dialog)
         self.menuFile.insertAction(self.actionQuit, self.actionSettings)
         self.menuFile.insertSeparator(self.actionQuit)
+        self.setup_scrolling_form()
         self.setup_log_window()
         self.restore_window_state()
 
@@ -1039,6 +1040,27 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             self.start_tmdb(key)
         return True
 
+    # The smallest the form area may get, and the height the log dock opens at the first time it is shown.
+    FORM_MIN_SIZE = (640, 240)
+    LOG_DOCK_HEIGHT = 160
+
+    def setup_scrolling_form(self):
+        """
+        Put the form in a scroll area. When a dock (the log window) or a small screen leaves less room than the form
+        needs, it scrolls instead of being squeezed until its widgets overlap and the Lookup button drops out of view.
+        """
+        form = self.takeCentralWidget()
+        # The .ui file's fixed minimum would let the form shrink below what its layout needs. Without it the form
+        # never gets smaller than its layout's minimum, and the scroll area makes up the difference.
+        form.setMinimumSize(0, 0)
+        self.form_scroll = QtWidgets.QScrollArea()
+        self.form_scroll.setObjectName('formScroll')
+        self.form_scroll.setWidgetResizable(True)
+        self.form_scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self.form_scroll.setMinimumSize(*self.FORM_MIN_SIZE)
+        self.form_scroll.setWidget(form)
+        self.setCentralWidget(self.form_scroll)
+
     def setup_log_window(self):
         """The log dock along the bottom, hidden until View > Log is ticked (F12)."""
         self.log_window = LogWindow(self)
@@ -1049,6 +1071,14 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.actionShowLog.setText('&Log')
         self.actionShowLog.setShortcut('F12')
         self.menuView.addAction(self.actionShowLog)
+        # Open short the first time, a saved layout (see restore_window_state) keeps whatever height it was left at.
+        self.log_dock_sized = False
+        self.actionShowLog.triggered.connect(self.size_log_window)
+
+    def size_log_window(self, checked=True):
+        if checked and not self.log_dock_sized:
+            self.log_dock_sized = True
+            self.resizeDocks([self.log_window], [self.LOG_DOCK_HEIGHT], Qt.Vertical)
 
     def restore_window_state(self):
         settings = app_settings()
@@ -1058,7 +1088,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         # Docks: whether the log window is open, and where.
         state = settings.value('window/state')
         if state:
-            self.restoreState(state)
+            self.log_dock_sized = self.restoreState(state)
 
     def closeEvent(self, event):
         settings = app_settings()

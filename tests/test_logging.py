@@ -183,3 +183,44 @@ def test_settings_dialog_shows_the_log_level(app):
     tagmkv.set_setting('logging/level', 'DEBUG')
     d = tagmkv.SettingsDialog()
     assert d.log_level.currentText() == 'DEBUG'
+
+
+def form_fits(win):
+    """True when the form has at least the room its layout needs, so no widget overlaps another or is cut off."""
+    form = win.form_scroll.widget()
+    return form.height() >= form.layout().minimumSize().height()
+
+
+def test_docked_log_window_does_not_squeeze_the_form(window):
+    win = window()
+    win.resize(935, 700)
+    win.show()
+    win.actionShowLog.trigger()
+    QApplication.processEvents()
+    assert win.log_window.isVisible()
+    # The form keeps the room it needs and scrolls, so the Lookup button can still be reached.
+    assert form_fits(win)
+    assert win.form_scroll.verticalScrollBar().maximum() > 0
+    win.form_scroll.ensureWidgetVisible(win.media_file_metadata_lookup_btn)
+    QApplication.processEvents()
+    button = win.media_file_metadata_lookup_btn
+    top_left = button.mapTo(win.form_scroll.viewport(), button.rect().topLeft())
+    assert win.form_scroll.viewport().rect().contains(top_left)
+
+
+def test_log_window_opens_short(window):
+    win = window()
+    win.resize(935, 886)
+    win.show()
+    win.actionShowLog.trigger()
+    QApplication.processEvents()
+    assert win.log_window.height() <= tagmkv.MainWindow.LOG_DOCK_HEIGHT + 10
+
+
+def test_form_needs_no_scrolling_when_there_is_room(window):
+    win = window()
+    win.resize(1000, 1300)
+    win.show()
+    QApplication.processEvents()
+    assert form_fits(win)
+    assert win.form_scroll.verticalScrollBar().maximum() == 0
