@@ -11,6 +11,9 @@ import re
 import datetime
 import subprocess
 import threading
+import queue
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import tempfile
 import shutil
 import xmltodict
@@ -861,31 +864,100 @@ def matroska_files_in(directory, cancelled=never_cancelled):
     return found
 
 
-def load_media_files(paths, progress_callback, cancelled=never_cancelled):
+# How many folders are searched, or files have their tags read, at the same time. The work is mostly waiting on the
+# disk and on mkvextract, so a few at once go faster even on one core, and a few is gentle on a network share.
+LOAD_THREADS = 4
+
+
+def in_order(pool, fn, items, cancelled, ahead):
+    """
+    Yield (item, future of fn(item)) for each item, in order, with up to `ahead` calls running in `pool` at once.
+    No new calls are started once `cancelled` returns True; the ones not yet running are dropped.
+    """
+    items = iter(items)
+    pending = deque()
+
+    def fill():
+        while len(pending) < ahead and not cancelled():
+            item = next(items, pending)   # pending stands in for "no more items"
+            if item is pending:
+                return
+            pending.append((item, pool.submit(fn, item)))
+
+    fill()
+    try:
+        while pending:
+            yield pending.popleft()
+            fill()
+    finally:
+        for item, future in pending:
+            future.cancel()
+
+
+def load_media_files(paths, progress_callback, cancelled=never_cancelled, threads=LOAD_THREADS, urgent=None):
     """
     Find the Matroska files in `paths` (see matroska_files) and read each one's tags, for running in a Worker so the
-    window stays responsive. Reports through `progress_callback.emit` (the Worker's progress signal):
+    window stays responsive. The paths are searched, and then the files read, `threads` at a time, and come back in
+    the order given. Reports through `progress_callback.emit` (the Worker's progress signal):
+        ('searching', done, paths)           as each path given has been searched
         ('found', total)                     once the files to open are known
-        ('examining', path, count, total)    as reading each file's tags starts
+        ('examining', path, count, total)    while waiting on each file's tags, in order
         ('loaded', mediafile, count, total)  as each file is read, so it can be listed right away
-    Checks `cancelled` between files and stops when it returns True. Returns (loaded, total, was_cancelled).
+    Checks `cancelled` between paths and files and stops when it returns True.
+
+    `urgent` is a queue.Queue of further lists of paths, opened by the user while this load runs. They jump ahead:
+    each is searched and read in full as soon as the path or file being waited on is done, then the load carries on.
+    Returns (loaded, total, was_cancelled), counting the urgent files too.
     """
-    files = matroska_files(paths, cancelled)
-    total = len(files)
-    if cancelled():
-        return 0, total, True
-    log.info("Opening %d file(s)", total)
-    progress_callback.emit(('found', total))
-    loaded = 0
-    for file in files:
+    paths = list(paths)
+    loaded = total = 0
+    with ThreadPoolExecutor(max_workers=threads, thread_name_prefix='tagmkv-load') as pool:
+
+        def read(files):
+            nonlocal loaded
+            for file, future in in_order(pool, MediaFile, files, cancelled, threads):
+                progress_callback.emit(('examining', file, loaded + 1, total))
+                mediafile = future.result()
+                loaded += 1
+                progress_callback.emit(('loaded', mediafile, loaded, total))
+
+        def serve_urgent():
+            nonlocal total
+            while urgent is not None and not cancelled():
+                try:
+                    more = urgent.get_nowait()
+                except queue.Empty:
+                    return
+                files = matroska_files(more, cancelled)
+                log.info("Opening %d file(s) ahead of the running load", len(files))
+                total += len(files)
+                read(files)
+
+        files = []
+        progress_callback.emit(('searching', 0, len(paths)))
+        searches = in_order(pool, lambda path: matroska_files([path], cancelled), paths, cancelled, threads)
+        for done, (path, future) in enumerate(searches, 1):
+            serve_urgent()
+            files.extend(future.result())
+            progress_callback.emit(('searching', done, len(paths)))
+        serve_urgent()
         if cancelled():
+            log.info("Opening cancelled while looking for files, %d found so far", len(files))
+            return loaded, total + len(files), True
+        total += len(files)
+        log.info("Opening %d file(s)", len(files))
+        progress_callback.emit(('found', total))
+        for file, future in in_order(pool, MediaFile, files, cancelled, threads):
+            serve_urgent()
+            progress_callback.emit(('examining', file, loaded + 1, total))
+            mediafile = future.result()
+            loaded += 1
+            progress_callback.emit(('loaded', mediafile, loaded, total))
+        serve_urgent()
+        if loaded < total:
             log.info("Opening cancelled after %d of %d file(s)", loaded, total)
             return loaded, total, True
-        progress_callback.emit(('examining', file, loaded + 1, total))
-        mediafile = MediaFile(file)
-        loaded += 1
-        progress_callback.emit(('loaded', mediafile, loaded, total))
-    return loaded, total, False
+        return loaded, total, False
 
 
 def tool_path(tool):
@@ -1094,8 +1166,8 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.load_cancel = None
         # The running load's Worker, held until it has finished so its signals object stays alive.
         self.load_worker = None
-        # Paths asked for while a load was running, opened once it is done.
-        self.pending_opens = []
+        # Paths opened while a load is running, handed to it to open next, ahead of the rest of its files.
+        self.urgent_opens = None
         # TMDB starts in a worker thread. Until it is done there is no self.tmdb to look anything up with, so start
         # from the cached genre lists and let the worker fetch any that are missing.
         self.tmdb = None
@@ -1204,12 +1276,22 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.actionSetApiKey.triggered.connect(lambda: self.prompt_api_key())
         self.menuFile.insertAction(self.actionQuit, self.actionSetApiKey)
         self.menuFile.insertSeparator(self.actionQuit)
-        self.menuEdit = self.menubar.addMenu('&Edit')
+        self.menuEdit = self.add_menu('&Edit')
         self.actionPreferences = QtWidgets.QAction('&Preferences...', self)
         self.actionPreferences.setMenuRole(QtWidgets.QAction.PreferencesRole)
         self.actionPreferences.setShortcut('Ctrl+,')
         self.actionPreferences.triggered.connect(self.settings_dialog)
         self.menuEdit.addAction(self.actionPreferences)
+
+    def add_menu(self, title):
+        """
+        Add a menu to the menu bar. The menu is made here rather than by QMenuBar.addMenu(title): PyQt can't tell when
+        a menu Qt made for itself is deleted, and may hand that stale wrapper back for a later window's menu at the
+        same address, which crashes.
+        """
+        menu = QtWidgets.QMenu(title, self.menubar)
+        self.menubar.addMenu(menu)
+        return menu
 
     def setup_icons(self):
         """Theme icons for the menu items and buttons, see standard_icon."""
@@ -1258,7 +1340,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.log_window = LogWindow(self)
         self.addDockWidget(Qt.BottomDockWidgetArea, self.log_window)
         self.log_window.hide()
-        self.menuView = self.menubar.addMenu('&View')
+        self.menuView = self.add_menu('&View')
         self.actionShowLog = self.log_window.toggleViewAction()
         self.actionShowLog.setText('&Log')
         self.actionShowLog.setShortcut('F12')
@@ -1821,22 +1903,25 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
     def open_files(self, files):
         """
-        Open files and folders in the background. Asked for while a load is running, they are opened after it. With
-        nothing to open (no paths, or only blank ones, as a desktop launcher can pass) no load is started at all.
+        Open files and folders in the background. Asked for while a load is running (from the Open dialog, say), they
+        jump ahead of the files it has still to read. With nothing to open (no paths, or only blank ones, as a desktop
+        launcher can pass) no load is started at all.
         """
         files = [path for path in (files or []) if path and path.strip()]
         if not files:
             return
         if self.is_loading():
-            log.info("Already opening files, %d more path(s) will be opened after them", len(files))
-            self.pending_opens.extend(files)
+            log.info("Opening %d more path(s) ahead of the files still loading", len(files))
+            self.urgent_opens.put(files)
             return
         self.start_load(files)
 
     def start_load(self, files):
         log.debug("Starting background load of %d path(s)", len(files))
         self.load_cancel = threading.Event()
-        self.load_worker = worker = Worker(load_media_files, files, progress_callback=True, cancelled=self.load_cancel.is_set)
+        self.urgent_opens = queue.Queue()
+        self.load_worker = worker = Worker(load_media_files, files, progress_callback=True,
+                                           cancelled=self.load_cancel.is_set, urgent=self.urgent_opens)
         worker.signals.progress.connect(self.load_progress)
         worker.signals.result.connect(self.load_result)
         worker.signals.error.connect(self.load_failed)
@@ -1850,7 +1935,13 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.load_pool.start(worker)
 
     def load_progress(self, progress):
-        if progress[0] == 'found':
+        if progress[0] == 'searching':
+            done, paths = progress[1:]
+            if paths > 1:
+                self.load_progress_bar.setRange(0, paths)
+                self.load_progress_bar.setValue(done)
+                self.statusbar.showMessage(f'Looking for Matroska files in {paths} folders and files...')
+        elif progress[0] == 'found':
             total = progress[1]
             self.load_progress_bar.setRange(0, max(total, 1))
             self.load_progress_bar.setValue(0)
@@ -1861,6 +1952,8 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             mediafile, count, total = progress[1:]
             log.debug("Opened file #%d: %s", count, mediafile.file)
             self.model.append(mediafile)
+            # The total grows when files opened during the load jump ahead.
+            self.load_progress_bar.setRange(0, max(total, count, 1))
             self.load_progress_bar.setValue(count)
             # Show the first file straight away, so it can be worked on while the rest load.
             self.open_complete()
@@ -1895,23 +1988,30 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         # last one goes here and the Worker's signals object is deleted on this, the thread it belongs to. Deleting
         # it on the worker thread can crash the app.
         self.load_pool.waitForDone()
+        cancelled = self.load_cancel.is_set()
+        # Paths opened just as the load was finishing, too late for it to pick them up.
+        late = []
+        while self.urgent_opens is not None and not self.urgent_opens.empty():
+            late.extend(self.urgent_opens.get_nowait())
         self.load_cancel = None
         self.load_worker = None
+        self.urgent_opens = None
         self.examining_text = ''
         self.load_file_label.clear()
         self.load_file_label.setToolTip('')
         self.load_file_label.hide()
         self.load_progress_bar.hide()
         self.load_cancel_button.hide()
-        if self.pending_opens:
-            files, self.pending_opens = self.pending_opens, []
-            self.start_load(files)
+        if late and not cancelled:
+            self.start_load(late)
 
     def cancel_load(self):
-        """Stop the running load after the file it is on, and drop any queued ones. Returns True if one was running."""
+        """
+        Stop the running load after the file it is on, files opened during it included. Returns True if one was
+        running.
+        """
         if not self.is_loading():
             return False
-        self.pending_opens = []
         self.load_cancel.set()
         self.load_cancel_button.setEnabled(False)
         self.statusbar.showMessage('Cancelling...')
