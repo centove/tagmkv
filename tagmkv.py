@@ -1790,8 +1790,11 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         return self.load_cancel is not None
 
     def open_files(self, files):
-        """Open files and folders in the background. Asked for while a load is running, they are opened after it."""
-        files = list(files or [])
+        """
+        Open files and folders in the background. Asked for while a load is running, they are opened after it. With
+        nothing to open (no paths, or only blank ones, as a desktop launcher can pass) no load is started at all.
+        """
+        files = [path for path in (files or []) if path and path.strip()]
         if not files:
             return
         if self.is_loading():
@@ -1891,7 +1894,8 @@ if __name__ == '__main__':
     app = QApplication(sys.argv)
     win = MainWindow(log_level=args.loglevel)
     win.show()
-    win.open_files(args.files)
+    if args.files:
+        win.open_files(args.files)
 
     sys.exit(app.exec())
 

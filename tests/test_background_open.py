@@ -142,3 +142,20 @@ def test_files_arrive_on_the_gui_thread_from_a_real_worker(app, movie_dir, mkvex
     assert done
     assert len(worked_in) == 2 and threading.main_thread() not in worked_in
     assert len(slots_in) == 3 and set(slots_in) == {threading.main_thread()}
+
+
+def test_a_new_window_has_no_load_running(window, tmdb):
+    win = window()
+    assert not win.is_loading()
+    assert win.load_progress_bar.isHidden() and win.load_cancel_button.isHidden()
+
+
+def test_nothing_to_open_starts_no_load(window, tmdb, mkvextract):
+    """Started with no files on the command line (or only blank arguments): no worker, no progress bar."""
+    win = window()
+    for nothing in (None, [], [''], ['  ']):
+        win.open_files(nothing)
+        assert tmdb.workers == []
+        assert not win.is_loading()
+        assert win.load_progress_bar.isHidden() and win.load_cancel_button.isHidden()
+    assert win.statusbar.currentMessage() == ''
