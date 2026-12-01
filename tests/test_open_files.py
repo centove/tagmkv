@@ -50,9 +50,56 @@ def test_matroska_files_keeps_only_matroska_and_logs_the_rest(files, caplog):
         found = tagmkv.matroska_files(paths)
     assert found == [str(files / 'Blade Runner (1982).mkv')]
     skipped = [r.getMessage() for r in caplog.records]
-    assert len(skipped) == 3
-    assert f"Skipping {files / 'The Poseidon Adventure (2005)'}: it is a directory" in skipped
+    assert len(skipped) == 2
     assert f"Skipping {files / 'Fake (2000).mkv'}: it is not a Matroska file" in skipped
+
+
+@pytest.fixture
+def movie_dir(tmp_path):
+    """A movie folder: two Matroska files, the usual extras, a fake .mkv, and a subfolder with another mkv."""
+    folder = tmp_path / 'Movies' / 'P' / 'The Poseidon Adventure (2005)'
+    folder.mkdir(parents=True)
+    (folder / 'The Poseidon Adventure (2005).mkv').write_bytes(MKV_HEADER)
+    (folder / 'Behind the Scenes.mka').write_bytes(MKV_HEADER)
+    (folder / 'The Poseidon Adventure (2005).en.srt').write_text('1\n00:00:01,000 --> 00:00:02,000\nHi\n')
+    (folder / 'movie.nfo').write_text('<movie/>')
+    (folder / 'poster.jpg').write_bytes(b'\xff\xd8\xff\xe0')
+    (folder / 'broken.mkv').write_bytes(b'not matroska')
+    (folder / 'Extras').mkdir()
+    (folder / 'Extras' / 'Trailer.mkv').write_bytes(MKV_HEADER)
+    return folder
+
+
+def test_directory_opens_the_matroska_files_inside_it(movie_dir, caplog):
+    with caplog.at_level(logging.WARNING, logger='tagmkv'):
+        found = tagmkv.matroska_files([str(movie_dir)])
+    assert found == [str(movie_dir / 'Behind the Scenes.mka'), str(movie_dir / 'The Poseidon Adventure (2005).mkv')]
+    # Extras, subtitles and the subfolder are skipped without a warning.
+    assert caplog.records == []
+
+
+def test_directory_is_searched_one_level_only(movie_dir):
+    assert str(movie_dir / 'Extras' / 'Trailer.mkv') not in tagmkv.matroska_files([str(movie_dir.parent)])
+    assert tagmkv.matroska_files([str(movie_dir.parent)]) == []
+
+
+def test_directory_skips_are_logged_at_debug(movie_dir, caplog):
+    with caplog.at_level(logging.DEBUG, logger='tagmkv'):
+        tagmkv.matroska_files([str(movie_dir)])
+    assert {r.levelno for r in caplog.records} == {logging.DEBUG}
+    assert f"Skipping {movie_dir / 'poster.jpg'}: it is not a Matroska file" in caplog.text
+
+
+def test_empty_directory_gives_nothing_and_no_warning(files, caplog):
+    with caplog.at_level(logging.WARNING, logger='tagmkv'):
+        assert tagmkv.matroska_files([str(files / 'The Poseidon Adventure (2005)')]) == []
+    assert caplog.records == []
+
+
+def test_directories_and_files_mixed(movie_dir, files):
+    found = tagmkv.matroska_files([str(files / 'Blade Runner (1982).mkv'), str(movie_dir)])
+    assert found == [str(files / 'Blade Runner (1982).mkv'), str(movie_dir / 'Behind the Scenes.mka'),
+                     str(movie_dir / 'The Poseidon Adventure (2005).mkv')]
 
 
 def test_relative_paths_are_made_absolute(files, monkeypatch, caplog):
@@ -71,7 +118,7 @@ class FakeThreadPool:
         self.started.append(worker)
 
 
-def test_open_files_never_hands_directories_to_mkvextract(files, mkvextract):
+def test_open_files_starts_nothing_without_matroska_files(files, mkvextract):
     window = SimpleNamespace(threadpool=FakeThreadPool(), add_file=lambda progress: None, open_complete=lambda: None,
                              open_file=tagmkv.MainWindow.open_file)
     tagmkv.MainWindow.open_files(window, [str(files / 'The Poseidon Adventure (2005)'), str(files / 'notes.txt')])
@@ -86,6 +133,15 @@ def test_open_files_opens_only_the_matroska_files(files, mkvextract):
                                           str(files / 'Blade Runner (1982).mkv')])
     worker, = window.threadpool.started
     assert worker.args == ([str(files / 'Blade Runner (1982).mkv')],)
+
+
+def test_open_files_loads_a_directory(movie_dir, mkvextract):
+    window = SimpleNamespace(threadpool=FakeThreadPool(), add_file=lambda progress: None, open_complete=lambda: None,
+                             open_file=tagmkv.MainWindow.open_file)
+    tagmkv.MainWindow.open_files(window, [str(movie_dir)])
+    worker, = window.threadpool.started
+    assert worker.args == ([str(movie_dir / 'Behind the Scenes.mka'),
+                            str(movie_dir / 'The Poseidon Adventure (2005).mkv')],)
 
 
 def test_mkvextract_failure_logs_full_path_and_output(media_file, mkvextract, caplog):
