@@ -53,6 +53,12 @@ level above, which you can also change in Edit > Preferences. To override it for
 cd into the tagmkv directory and run tagmkv.py 
 point it at some MKV files and you can set the metadata as presented in the UI. [CTRL+S] will save to the mkvfile.
 
+Files and folders can be given on the command line. A folder is searched one level deep (subfolders are not entered)
+and the Matroska files in it are opened; subtitles, images and other files there are skipped. Files are checked by
+their contents, not their extension, so a file named .mkv that isn't Matroska is skipped with a warning.
+
+    ./tagmkv.py "/media/Movies/P/The Poseidon Adventure (2005)" Other.Movie.2001.mkv
+
 This works for me and my layout, feel free to modify and send pull requests for enhancements/fixes.
 
 

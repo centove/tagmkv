@@ -791,19 +791,43 @@ def matroska_problem(path):
 
 def matroska_files(paths):
     """
-    The paths that are Matroska files, made absolute. Directories are skipped quietly (logged at DEBUG only); any
-    other path skipped gets a warning with its full path.
+    The paths that are Matroska files, made absolute. A directory is searched one level deep (not recursively) and
+    the Matroska files in it are kept; everything else in it is skipped quietly (logged at DEBUG only). Any other
+    path given directly that isn't a Matroska file gets a warning with its full path.
     """
     found = []
     for path in paths:
         if os.path.isdir(path):
-            log.debug("Skipping directory %s", os.path.abspath(path))
+            found.extend(matroska_files_in(path))
             continue
         problem = matroska_problem(path)
         if problem:
             log.warning("Skipping %s: %s", os.path.abspath(path), problem)
         else:
             found.append(os.path.abspath(path))
+    return found
+
+
+def matroska_files_in(directory):
+    """The Matroska files directly inside directory, sorted by name and made absolute. Subdirectories are not entered."""
+    directory = os.path.abspath(directory)
+    try:
+        names = sorted(os.listdir(directory))
+    except OSError as err:
+        log.warning("Could not read directory %s: %s", directory, err.strerror or err)
+        return []
+    found = []
+    for name in names:
+        path = os.path.join(directory, name)
+        if os.path.isdir(path):
+            log.debug("Not descending into %s", path)
+            continue
+        problem = matroska_problem(path)
+        if problem:
+            log.debug("Skipping %s: %s", path, problem)
+        else:
+            found.append(path)
+    log.debug("Found %d Matroska file(s) in %s", len(found), directory)
     return found
 
 
