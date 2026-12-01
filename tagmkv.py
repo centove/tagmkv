@@ -790,9 +790,15 @@ def matroska_problem(path):
 
 
 def matroska_files(paths):
-    """The paths that are Matroska files, made absolute, logging a warning with the full path for each one skipped."""
+    """
+    The paths that are Matroska files, made absolute. Directories are skipped quietly (logged at DEBUG only); any
+    other path skipped gets a warning with its full path.
+    """
     found = []
     for path in paths:
+        if os.path.isdir(path):
+            log.debug("Skipping directory %s", os.path.abspath(path))
+            continue
         problem = matroska_problem(path)
         if problem:
             log.warning("Skipping %s: %s", os.path.abspath(path), problem)

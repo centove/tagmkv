@@ -50,9 +50,16 @@ def test_matroska_files_keeps_only_matroska_and_logs_the_rest(files, caplog):
         found = tagmkv.matroska_files(paths)
     assert found == [str(files / 'Blade Runner (1982).mkv')]
     skipped = [r.getMessage() for r in caplog.records]
-    assert len(skipped) == 3
-    assert f"Skipping {files / 'The Poseidon Adventure (2005)'}: it is a directory" in skipped
+    assert len(skipped) == 2
     assert f"Skipping {files / 'Fake (2000).mkv'}: it is not a Matroska file" in skipped
+
+
+def test_directories_are_skipped_without_a_warning(files, caplog):
+    with caplog.at_level(logging.DEBUG, logger='tagmkv'):
+        found = tagmkv.matroska_files([str(files / 'The Poseidon Adventure (2005)')])
+    assert found == []
+    assert [r.levelno for r in caplog.records] == [logging.DEBUG]
+    assert str(files / 'The Poseidon Adventure (2005)') in caplog.text
 
 
 def test_relative_paths_are_made_absolute(files, monkeypatch, caplog):
