@@ -1,0 +1,144 @@
+"""
+Opening files in the background: the folder search, the Matroska check and tag reading run in a Worker, files are
+listed as they are read, and a load can be cancelled. Loads run synchronously here (the `tmdb` fixture collects the
+workers and `tmdb.run()` runs them), except for one test that uses a real thread.
+"""
+import threading
+import time
+
+from PyQt5.QtCore import QThreadPool
+
+import tagmkv
+from test_open_files import MKV_HEADER, files, movie_dir  # noqa: F401  (shared fixtures)
+from test_settings import app, tmdb, window  # noqa: F401  (shared fixtures)
+
+
+class Progress:
+    """Stands in for the Worker's progress signal."""
+    def __init__(self):
+        self.events = []
+
+    def emit(self, event):
+        self.events.append(event)
+
+
+def file_names(win):
+    return [m.metadata['file_name'] for m in win.model.mediafiles]
+
+
+def test_load_reports_the_total_then_each_file(movie_dir, mkvextract):
+    progress = Progress()
+    result = tagmkv.load_media_files([str(movie_dir)], progress)
+    assert result == (2, 2, False)
+    assert progress.events[0] == ('found', 2)
+    loaded = progress.events[1:]
+    assert [(event[0], event[1].file, event[2], event[3]) for event in loaded] == [
+        ('loaded', str(movie_dir / 'Behind the Scenes.mka'), 1, 2),
+        ('loaded', str(movie_dir / 'The Poseidon Adventure (2005).mkv'), 2, 2)]
+
+
+def test_load_stops_between_files_when_cancelled(movie_dir, mkvextract):
+    progress = Progress()
+    # Cancel as soon as the first file has been read.
+    result = tagmkv.load_media_files([str(movie_dir)], progress, cancelled=lambda: len(progress.events) > 1)
+    assert result == (1, 2, True)
+    assert len(mkvextract.calls) == 1
+
+
+def test_cancelled_search_reads_nothing(movie_dir, mkvextract):
+    progress = Progress()
+    assert tagmkv.load_media_files([str(movie_dir)], progress, cancelled=lambda: True) == (0, 0, True)
+    assert progress.events == []
+    assert mkvextract.calls == []
+
+
+def test_open_files_leaves_the_work_to_the_worker(window, tmdb, movie_dir, mkvextract, monkeypatch):
+    win = window()
+    searched = []
+    real_search = tagmkv.matroska_files
+    monkeypatch.setattr(tagmkv, 'matroska_files', lambda *args: searched.append(args) or real_search(*args))
+    win.open_files([str(movie_dir)])
+    # Nothing searched or read yet: that happens in the worker, not in open_files.
+    assert searched == [] and mkvextract.calls == []
+    assert win.is_loading()
+    assert not win.load_progress_bar.isHidden() and not win.load_cancel_button.isHidden()
+    tmdb.run()
+    assert file_names(win) == ['Behind the Scenes.mka', 'The Poseidon Adventure (2005).mkv']
+    assert not win.is_loading()
+    assert win.load_progress_bar.isHidden() and win.load_cancel_button.isHidden()
+    assert win.statusbar.currentMessage() == 'Opened 2 file(s).'
+
+
+def test_first_file_is_selected_as_it_arrives(window, tmdb, movie_dir, mkvextract):
+    win = window()
+    win.open_files([str(movie_dir)])
+    tmdb.run()
+    assert win.current_media_file() is win.model.mediafiles[0]
+
+
+def test_no_matroska_files_says_so(window, tmdb, files, mkvextract):
+    win = window()
+    win.open_files([str(files / 'notes.txt'), str(files / 'The Poseidon Adventure (2005)')])
+    tmdb.run()
+    assert win.model.mediafiles == []
+    assert win.statusbar.currentMessage() == 'No Matroska files found.'
+
+
+def test_open_during_a_load_waits_for_it(window, tmdb, files, movie_dir, mkvextract):
+    win = window()
+    win.open_files([str(movie_dir)])
+    win.open_files([str(files / 'Blade Runner (1982).mkv')])
+    assert len(tmdb.workers) == 1
+    tmdb.run()
+    assert file_names(win) == ['Behind the Scenes.mka', 'The Poseidon Adventure (2005).mkv', 'Blade Runner (1982).mkv']
+    assert not win.is_loading()
+
+
+def test_cancel_stops_the_load_and_drops_queued_opens(window, tmdb, files, movie_dir, mkvextract):
+    win = window()
+    win.open_files([str(movie_dir)])
+    win.open_files([str(files / 'Blade Runner (1982).mkv')])
+    assert win.cancel_load() is True
+    assert not win.load_cancel_button.isEnabled()
+    tmdb.run()
+    assert win.model.mediafiles == []
+    assert mkvextract.calls == []
+    assert not win.is_loading() and win.pending_opens == []
+    assert win.cancel_load() is False
+
+
+def test_a_failed_load_is_reported_and_cleared(window, tmdb, movie_dir, monkeypatch, caplog):
+    def broken(paths, progress_callback, cancelled):
+        raise RuntimeError('disk on fire')
+    monkeypatch.setattr(tagmkv, 'load_media_files', broken)
+    win = window()
+    win.open_files([str(movie_dir)])
+    tmdb.run()
+    assert win.statusbar.currentMessage() == 'Opening files failed: disk on fire'
+    assert not win.is_loading() and win.load_progress_bar.isHidden()
+    assert 'Traceback' in caplog.text
+
+
+def test_files_arrive_on_the_gui_thread_from_a_real_worker(app, movie_dir, mkvextract, monkeypatch):
+    """Run the load in a real QThreadPool: the work happens off the GUI thread, the progress slots run on it."""
+    worked_in, slots_in, done = [], [], []
+    real_init = tagmkv.MediaFile.__init__
+
+    def init(self, file):
+        worked_in.append(threading.current_thread())
+        real_init(self, file)
+
+    pool = QThreadPool()
+    worker = tagmkv.Worker(tagmkv.load_media_files, [str(movie_dir)], progress_callback=True)
+    worker.signals.progress.connect(lambda event: slots_in.append(threading.current_thread()))
+    worker.signals.finished.connect(lambda: done.append(True))
+    monkeypatch.setattr(tagmkv.MediaFile, '__init__', init)
+    pool.start(worker)
+    deadline = time.monotonic() + 10
+    while not done and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.01)
+    pool.waitForDone()
+    assert done
+    assert len(worked_in) == 2 and threading.main_thread() not in worked_in
+    assert len(slots_in) == 3 and set(slots_in) == {threading.main_thread()}

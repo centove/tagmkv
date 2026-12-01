@@ -57,6 +57,10 @@ Files and folders can be given on the command line. A folder is searched one lev
 and the Matroska files in it are opened; subtitles, images and other files there are skipped. Files are checked by
 their contents, not their extension, so a file named .mkv that isn't Matroska is skipped with a warning.
 
+Files are opened in the background, so the window stays usable while a big folder loads. Each file appears in the
+list as soon as its tags are read, the status bar shows how far along it is, and its Cancel button stops the load
+(files already opened stay open). Files opened while a load is running are opened after it.
+
     ./tagmkv.py "/media/Movies/P/The Poseidon Adventure (2005)" Other.Movie.2001.mkv
 
 This works for me and my layout, feel free to modify and send pull requests for enhancements/fixes.

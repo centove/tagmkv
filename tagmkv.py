@@ -10,6 +10,7 @@ import pickle
 import re
 import datetime
 import subprocess
+import threading
 import tempfile
 import shutil
 import xmltodict
@@ -607,6 +608,13 @@ class MediaFileModel(QtCore.QAbstractListModel):
         super(MediaFileModel, self).__init__(*args, **kwargs)
         self.mediafiles = mediafiles or []
 
+    def append(self, mediafile):
+        """Add a file at the end. Only the new row is laid out, so adding many files one by one stays quick."""
+        row = len(self.mediafiles)
+        self.beginInsertRows(QModelIndex(), row, row)
+        self.mediafiles.append(mediafile)
+        self.endInsertRows()
+
     def data(self, index, role):
         mediafile = self.mediafiles[index.row()]
         metadata = mediafile.get_media_file_metadata()
@@ -789,16 +797,23 @@ def matroska_problem(path):
     return None
 
 
-def matroska_files(paths):
+def never_cancelled():
+    return False
+
+
+def matroska_files(paths, cancelled=never_cancelled):
     """
     The paths that are Matroska files, made absolute. A directory is searched one level deep (not recursively) and
     the Matroska files in it are kept; everything else in it is skipped quietly (logged at DEBUG only). Any other
-    path given directly that isn't a Matroska file gets a warning with its full path.
+    path given directly that isn't a Matroska file gets a warning with its full path. `cancelled` is checked before
+    each path, and once it returns True the search stops and what was found so far is returned.
     """
     found = []
     for path in paths:
+        if cancelled():
+            break
         if os.path.isdir(path):
-            found.extend(matroska_files_in(path))
+            found.extend(matroska_files_in(path, cancelled))
             continue
         problem = matroska_problem(path)
         if problem:
@@ -808,8 +823,11 @@ def matroska_files(paths):
     return found
 
 
-def matroska_files_in(directory):
-    """The Matroska files directly inside directory, sorted by name and made absolute. Subdirectories are not entered."""
+def matroska_files_in(directory, cancelled=never_cancelled):
+    """
+    The Matroska files directly inside directory, sorted by name and made absolute. Subdirectories are not entered.
+    Stops early, with what was found so far, once `cancelled` returns True.
+    """
     directory = os.path.abspath(directory)
     try:
         names = sorted(os.listdir(directory))
@@ -818,6 +836,8 @@ def matroska_files_in(directory):
         return []
     found = []
     for name in names:
+        if cancelled():
+            break
         path = os.path.join(directory, name)
         if os.path.isdir(path):
             log.debug("Not descending into %s", path)
@@ -829,6 +849,31 @@ def matroska_files_in(directory):
             found.append(path)
     log.debug("Found %d Matroska file(s) in %s", len(found), directory)
     return found
+
+
+def load_media_files(paths, progress_callback, cancelled=never_cancelled):
+    """
+    Find the Matroska files in `paths` (see matroska_files) and read each one's tags, for running in a Worker so the
+    window stays responsive. Reports through `progress_callback.emit` (the Worker's progress signal):
+        ('found', total)                     once the files to open are known
+        ('loaded', mediafile, count, total)  as each file is read, so it can be listed right away
+    Checks `cancelled` between files and stops when it returns True. Returns (loaded, total, was_cancelled).
+    """
+    files = matroska_files(paths, cancelled)
+    total = len(files)
+    if cancelled():
+        return 0, total, True
+    log.info("Opening %d file(s)", total)
+    progress_callback.emit(('found', total))
+    loaded = 0
+    for file in files:
+        if cancelled():
+            log.info("Opening cancelled after %d of %d file(s)", loaded, total)
+            return loaded, total, True
+        mediafile = MediaFile(file)
+        loaded += 1
+        progress_callback.emit(('loaded', mediafile, loaded, total))
+    return loaded, total, False
 
 
 def tool_path(tool):
@@ -1029,6 +1074,10 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.setup_cast_model()
         self.setup_crew_model()
         self.threadpool = QThreadPool()
+        # Set while files are being opened in the background: cancels that load when set.
+        self.load_cancel = None
+        # Paths asked for while a load was running, opened once it is done.
+        self.pending_opens = []
         # TMDB starts in a worker thread. Until it is done there is no self.tmdb to look anything up with, so start
         # from the cached genre lists and let the worker fetch any that are missing.
         self.tmdb = None
@@ -1041,6 +1090,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.setup_icons()
         self.setup_scrolling_form()
         self.setup_log_window()
+        self.setup_load_progress()
         self.restore_window_state()
 
         self.media_file_metadata_lookup_btn.setEnabled(False)
@@ -1202,6 +1252,23 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             self.log_dock_sized = True
             self.resizeDocks([self.log_window], [self.LOG_DOCK_HEIGHT], Qt.Vertical)
 
+    def setup_load_progress(self):
+        """A progress bar and Cancel button at the right of the status bar, shown only while files are opening."""
+        self.load_progress_bar = QtWidgets.QProgressBar()
+        self.load_progress_bar.setMaximumWidth(200)
+        self.load_progress_bar.setFormat('%v of %m')
+        self.load_cancel_button = QtWidgets.QToolButton()
+        self.load_cancel_button.setText('Cancel')
+        self.load_cancel_button.setToolTip('Stop opening files. The files already opened stay open.')
+        self.load_cancel_button.setIcon(standard_icon('process-stop', SP.SP_BrowserStop))
+        self.load_cancel_button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.load_cancel_button.setAutoRaise(True)
+        self.load_cancel_button.clicked.connect(self.cancel_load)
+        self.statusbar.addPermanentWidget(self.load_progress_bar)
+        self.statusbar.addPermanentWidget(self.load_cancel_button)
+        self.load_progress_bar.hide()
+        self.load_cancel_button.hide()
+
     def restore_window_state(self):
         settings = app_settings()
         geometry = settings.value('window/geometry')
@@ -1217,6 +1284,9 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         settings.setValue('window/geometry', self.saveGeometry())
         settings.setValue('window/state', self.saveState())
         settings.sync()
+        # Stop a load, and give it a moment to finish the file it is on, so it doesn't outlive the window.
+        if self.cancel_load():
+            self.threadpool.waitForDone(3000)
         self.log_window.detach()
         super().closeEvent(event)
 
@@ -1712,40 +1782,96 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.model.layoutChanged.emit()
         self.clear_metadata_display()
 
-    def open_file(self, files, progress_callback):
-        file_count = len(files)
-        log.info("Opening %d file(s)", file_count)
-        count = 1
-        for file in files:
-            mediafile = MediaFile(file)
-            progress_callback.emit((mediafile, count))
-            count += 1
-        return
+    #
+    # Opening files. The folder search, the Matroska check and reading the tags run in a Worker, so a big folder
+    # doesn't freeze the window; each file is listed as soon as its tags are read.
+    #
+    def is_loading(self):
+        return self.load_cancel is not None
 
-    def add_file(self, progress):
-        mediafile, count = progress
-        log.debug("Opened file #%d: %s", count, mediafile.file)
-        self.model.mediafiles.append(mediafile)
-        self.model.layoutChanged.emit()
+    def open_files(self, files):
+        """Open files and folders in the background. Asked for while a load is running, they are opened after it."""
+        files = list(files or [])
+        if not files:
+            return
+        if self.is_loading():
+            log.info("Already opening files, %d more path(s) will be opened after them", len(files))
+            self.pending_opens.extend(files)
+            return
+        self.start_load(files)
+
+    def start_load(self, files):
+        self.load_cancel = threading.Event()
+        worker = Worker(load_media_files, files, progress_callback=True, cancelled=self.load_cancel.is_set)
+        worker.signals.progress.connect(self.load_progress)
+        worker.signals.result.connect(self.load_result)
+        worker.signals.error.connect(self.load_failed)
+        worker.signals.finished.connect(self.load_finished)
+        # Busy until the search is done and the number of files is known.
+        self.load_progress_bar.setRange(0, 0)
+        self.load_progress_bar.show()
+        self.load_cancel_button.setEnabled(True)
+        self.load_cancel_button.show()
+        self.statusbar.showMessage('Looking for Matroska files...')
+        self.threadpool.start(worker)
+
+    def load_progress(self, progress):
+        if progress[0] == 'found':
+            total = progress[1]
+            self.load_progress_bar.setRange(0, max(total, 1))
+            self.load_progress_bar.setValue(0)
+            self.statusbar.showMessage(f'Opening {total} file(s)...')
+        elif progress[0] == 'loaded':
+            mediafile, count, total = progress[1:]
+            log.debug("Opened file #%d: %s", count, mediafile.file)
+            self.model.append(mediafile)
+            self.load_progress_bar.setValue(count)
+            # Show the first file straight away, so it can be worked on while the rest load.
+            self.open_complete()
+
+    def load_result(self, result):
+        loaded, total, cancelled = result
+        if cancelled:
+            self.statusbar.showMessage(f'Cancelled, opened {loaded} of {total} file(s).', 10000)
+        elif total:
+            self.statusbar.showMessage(f'Opened {loaded} file(s).', 5000)
+        else:
+            self.statusbar.showMessage('No Matroska files found.', 5000)
+
+    def load_failed(self, error):
+        # The Worker has already logged it with the traceback.
+        exctype, value, trace = error
+        self.statusbar.showMessage(f'Opening files failed: {value}', 10000)
+
+    def load_finished(self):
+        self.load_cancel = None
+        self.load_progress_bar.hide()
+        self.load_cancel_button.hide()
+        if self.pending_opens:
+            files, self.pending_opens = self.pending_opens, []
+            self.start_load(files)
+
+    def cancel_load(self):
+        """Stop the running load after the file it is on, and drop any queued ones. Returns True if one was running."""
+        if not self.is_loading():
+            return False
+        self.pending_opens = []
+        self.load_cancel.set()
+        self.load_cancel_button.setEnabled(False)
+        self.statusbar.showMessage('Cancelling...')
+        return True
 
     def open_complete(self):
+        """Select the last file in the list, unless something is already selected."""
         indexes = self.media_file_view.selectedIndexes()
         if indexes:
             # Something selected. leave it be.
             return
-        # Select the last file added.
-        file_count = self.model.rowCount(QModelIndex)
-        index = self.model.index(file_count - 1,0)
-        self.media_file_view.selectionModel().setCurrentIndex(index,QItemSelectionModel.SelectCurrent)
-
-    def open_files (self, files):
-        files = matroska_files(files or [])
-        if not files:
+        file_count = self.model.rowCount(QModelIndex())
+        if not file_count:
             return
-        worker = Worker(self.open_file, files, progress_callback=self.add_file)
-        worker.signals.finished.connect(self.open_complete)
-        worker.signals.progress.connect(self.add_file)
-        self.threadpool.start(worker)
+        index = self.model.index(file_count - 1, 0)
+        self.media_file_view.selectionModel().setCurrentIndex(index, QItemSelectionModel.SelectCurrent)
 
     def files_dialog(self):
         files, _ = QFileDialog.getOpenFileNames(self, 'Open Media files', self.current_path, 'Media Files (*.mkv *.mka)')
