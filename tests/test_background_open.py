@@ -3,8 +3,12 @@ Opening files in the background: the folder search, the Matroska check and tag r
 listed as they are read, and a load can be cancelled. Loads run synchronously here (the `tmdb` fixture collects the
 workers and `tmdb.run()` runs them), except for one test that uses a real thread.
 """
+import gc
+import logging
 import threading
 import time
+
+import pytest
 
 from PyQt5.QtCore import QThreadPool
 
@@ -159,3 +163,66 @@ def test_nothing_to_open_starts_no_load(window, tmdb, mkvextract):
         assert not win.is_loading()
         assert win.load_progress_bar.isHidden() and win.load_cancel_button.isHidden()
     assert win.statusbar.currentMessage() == ''
+
+
+@pytest.fixture
+def real_window(app, monkeypatch):
+    """A main window with real thread pools (no TMDB key, so no TMDB task), as started with no files."""
+    monkeypatch.setattr(tagmkv, 'load_api_key', lambda: None)
+    monkeypatch.setattr(tagmkv.MainWindow, 'prompt_api_key', lambda self, message=None: None)
+    monkeypatch.setattr(tagmkv.MainWindow, 'load_genres', lambda self, name: [])
+    win = tagmkv.MainWindow()
+    yield win
+    win.close()
+
+
+def wait_for_load(app, win, seconds=10):
+    deadline = time.monotonic() + seconds
+    while win.is_loading() and time.monotonic() < deadline:
+        app.processEvents()
+        gc.collect()
+        time.sleep(0.01)
+    app.processEvents()
+
+
+def test_open_after_a_no_file_start_loads_the_file(app, real_window, files, mkvextract, caplog):
+    """Started with no files, then a file opened from the dialog: it loads, and isn't queued behind anything."""
+    win = real_window
+    win.open_files([])
+    assert not win.is_loading()
+    with caplog.at_level(logging.INFO, logger='tagmkv'):
+        win.open_files([str(files / 'Blade Runner (1982).mkv')])
+        wait_for_load(app, win)
+    assert 'Already opening files' not in caplog.text
+    assert file_names(win) == ['Blade Runner (1982).mkv']
+    assert not win.is_loading() and win.load_worker is None
+    assert win.load_progress_bar.isHidden() and win.load_cancel_button.isHidden()
+
+
+def test_a_load_that_finds_nothing_clears_the_busy_state(app, real_window, files, mkvextract):
+    win = real_window
+    win.open_files([str(files / 'notes.txt')])
+    wait_for_load(app, win)
+    assert not win.is_loading() and win.load_progress_bar.isHidden()
+    assert win.statusbar.currentMessage() == 'No Matroska files found.'
+    # And the next open goes straight through.
+    win.open_files([str(files / 'Blade Runner (1982).mkv')])
+    wait_for_load(app, win)
+    assert file_names(win) == ['Blade Runner (1982).mkv']
+
+
+def test_a_busy_tmdb_task_does_not_hold_up_a_load(app, real_window, files, mkvextract):
+    """Fill the shared pool with tasks that block, as TMDB can on a slow network: the load still runs."""
+    win = real_window
+    release = threading.Event()
+    blockers = [tagmkv.Worker(lambda progress_callback: release.wait(10), progress_callback=None)
+                for _ in range(win.threadpool.maxThreadCount())]
+    for blocker in blockers:
+        win.threadpool.start(blocker)
+    try:
+        win.open_files([str(files / 'Blade Runner (1982).mkv')])
+        wait_for_load(app, win, seconds=5)
+        assert file_names(win) == ['Blade Runner (1982).mkv']
+    finally:
+        release.set()
+        win.threadpool.waitForDone()
