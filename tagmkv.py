@@ -18,7 +18,8 @@ import lxml.etree as ET
 from PyQt5 import QtCore, QtGui, QtWidgets, uic
 from PyQt5.uic import loadUi
 from PyQt5.QtWidgets import QApplication, QFileDialog, QListWidgetItem, QMessageBox, QDialog
-from PyQt5.QtGui import QColor, QStandardItemModel, QStandardItem
+from PyQt5.QtGui import QColor, QStandardItemModel, QStandardItem, QPixmap
+from PyQt5.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply
 from PyQt5.QtCore import ( Qt, QDate, QUrl, QModelIndex, QItemSelectionModel, QObject, pyqtSignal, QRunnable,
                          pyqtSlot, QThreadPool, QSettings, QTimer)
 from tmdbv3api import *
@@ -494,6 +495,9 @@ class SearchResults(QDialog):
         self.tmdb = tmdb
         self.tmdb_config = Configuration().info()
         self.search_results = results
+        # The poster is fetched with QtNetwork and shown in a QLabel, so no web engine (QtWebKit) is needed.
+        self.poster_manager = QNetworkAccessManager(self)
+        self.poster_reply = None
         self.ReleaseDate.clear() 
         for res in results:
             if 'name' in res:
@@ -513,8 +517,34 @@ class SearchResults(QDialog):
         selected = self.ResultsList.item(self.ResultsList.currentRow())
         return selected
 
+    def clearPoster(self):
+        if self.poster_reply is not None:
+            reply, self.poster_reply = self.poster_reply, None
+            reply.abort()
+        self.Poster.clear()
+
+    def loadPoster(self, url):
+        self.clearPoster()
+        request = QNetworkRequest(QUrl(url))
+        request.setAttribute(QNetworkRequest.FollowRedirectsAttribute, True)
+        reply = self.poster_manager.get(request)
+        reply.finished.connect(lambda: self.posterLoaded(reply))
+        self.poster_reply = reply
+
+    def posterLoaded(self, reply):
+        reply.deleteLater()
+        # Ignore a reply for a result that is no longer selected.
+        if reply is not self.poster_reply:
+            return
+        self.poster_reply = None
+        if reply.error() != QNetworkReply.NoError:
+            return
+        pixmap = QPixmap()
+        if pixmap.loadFromData(reply.readAll()):
+            self.Poster.setPixmap(pixmap.scaled(self.Poster.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
     def fillResult(self, result):
-        self.Poster.load(QUrl("about:blank"))
+        self.clearPoster()
         if 'overview' in result:
             self.Summary.setText(result['overview'])
         if 'release_date' in result:
@@ -532,7 +562,7 @@ class SearchResults(QDialog):
         if 'poster_path' in result:
             if result['poster_path'] is not None:
                 poster_url = self.tmdb_config['images']['secure_base_url'] + 'w185' + result['poster_path']
-                self.Poster.load(QUrl(poster_url))
+                self.loadPoster(poster_url)
 
     def ResultsListClicked(self, item):
         result = item.data(Qt.UserRole)

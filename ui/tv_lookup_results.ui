@@ -52,7 +52,7 @@
     <bool>true</bool>
    </property>
   </widget>
-  <widget class="QWebView" name="Poster">
+  <widget class="QLabel" name="Poster">
    <property name="geometry">
     <rect>
      <x>310</x>
@@ -61,10 +61,17 @@
      <height>221</height>
     </rect>
    </property>
-   <property name="url">
-    <url>
-     <string>about:blank</string>
-    </url>
+   <property name="minimumSize">
+    <size>
+     <width>150</width>
+     <height>200</height>
+    </size>
+   </property>
+   <property name="frameShape">
+    <enum>QFrame::Panel</enum>
+   </property>
+   <property name="alignment">
+    <set>Qt::AlignCenter</set>
    </property>
   </widget>
   <widget class="QDateEdit" name="ReleaseDate">
@@ -84,13 +91,6 @@
    </property>
   </widget>
  </widget>
- <customwidgets>
-  <customwidget>
-   <class>QWebView</class>
-   <extends>QWidget</extends>
-   <header location="global">QtWebKitWidgets/QWebView</header>
-  </customwidget>
- </customwidgets>
  <resources/>
  <connections>
   <connection>
