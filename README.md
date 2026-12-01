@@ -55,7 +55,9 @@ point it at some MKV files and you can set the metadata as presented in the UI. 
 
 Files and folders can be given on the command line, or opened from the File menu: File > Open File... (Ctrl+O) picks
 one or more .mkv files, and File > Open Folder... (Ctrl+Shift+O) opens a whole folder, such as a season of a TV show,
-and next starts in the folder above it so the next season is one click away. A folder is searched one level deep (subfolders are not entered)
+and next starts in that folder. When the folder is inside a TV library, a folder above it named like `TV`,
+`TV Shows`, `tv_series` or `Television`, it next starts in the show's folder instead, so the next season is one click
+away. A folder is searched one level deep (subfolders are not entered)
 and the Matroska files in it are opened; subtitles, images and other files there are skipped. Files are checked by
 their contents, not their extension, so a file named .mkv that isn't Matroska is skipped with a warning.
 

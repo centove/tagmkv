@@ -226,27 +226,58 @@ def test_cancelled_open_keeps_the_last_folder(window, tmp_path, monkeypatch):
     assert tagmkv.get_setting('paths/last_open_dir') == str(tmp_path)
 
 
-def test_open_folder_opens_the_chosen_folder(window, tmp_path, monkeypatch):
+@pytest.fixture
+def pick_folder(window, monkeypatch):
+    """Open Folder with the dialog answering `folder`: what the dialog was started in, and what was opened."""
+    def pick(folder):
+        win = window()
+        asked, opened = [], []
+
+        def get_existing_directory(parent, caption, directory):
+            asked.append(directory)
+            return str(folder)
+        monkeypatch.setattr(tagmkv.QFileDialog, 'getExistingDirectory', get_existing_directory)
+        monkeypatch.setattr(win, 'open_files', opened.append)
+        win.actionOpenFolder.trigger()
+        return win, asked, opened
+    return pick
+
+
+def test_open_folder_opens_the_chosen_folder(pick_folder, tmp_path):
     """The folder goes to open_files whole, so the background loader searches it like a command line folder."""
-    season = tmp_path / 'Show' / 'Season 01'
-    season.mkdir(parents=True)
+    folder = tmp_path / 'Movies' / 'Alien (1979)'
+    folder.mkdir(parents=True)
     tagmkv.set_setting('paths/last_open_dir', str(tmp_path))
-    win = window()
-    asked = []
-    opened = []
-
-    def get_existing_directory(parent, caption, directory):
-        asked.append(directory)
-        return str(season)
-    monkeypatch.setattr(tagmkv.QFileDialog, 'getExistingDirectory', get_existing_directory)
-    monkeypatch.setattr(win, 'open_files', opened.append)
-
-    win.actionOpenFolder.trigger()
+    win, asked, opened = pick_folder(folder)
     assert asked == [str(tmp_path)]
+    assert opened == [[str(folder)]]
+    # Not a TV library, so next time it starts in the folder just opened.
+    assert win.current_path == str(folder)
+    assert tagmkv.get_setting('paths/last_open_dir') == str(folder)
+
+
+def test_open_folder_in_a_tv_library_starts_next_at_the_show(pick_folder, tmp_path):
+    season = tmp_path / 'TV Shows' / 'Firefly' / 'Season 01'
+    season.mkdir(parents=True)
+    win, asked, opened = pick_folder(season)
     assert opened == [[str(season)]]
     # Next time it starts in the show's folder, next to the other seasons.
     assert win.current_path == str(season.parent)
     assert tagmkv.get_setting('paths/last_open_dir') == str(season.parent)
+
+
+@pytest.mark.parametrize('path, expected', [
+    ('/media/TV Shows/Firefly/Season 01', True),
+    ('/media/TV/Firefly/Season 01', True),
+    ('/media/tv_series/Firefly', True),
+    ('/media/TV.Show/Firefly', True),
+    ('/media/Television/Firefly', True),
+    ('/media/Movies/Alien (1979)', False),
+    ('/media/TVs for sale/Firefly', False),
+    ('/media/TV Shows', False),  # The library itself, not a show in it.
+])
+def test_in_tv_library(path, expected):
+    assert tagmkv.in_tv_library(path) is expected
 
 
 def test_cancelled_open_folder_does_nothing(window, tmp_path, monkeypatch):
