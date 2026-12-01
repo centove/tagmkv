@@ -33,7 +33,7 @@ Edit > Preferences, or edit the file while tagmkv is not running. A blank value 
     mkvpropedit=mkvpropedit
 
     [paths]
-    last_open_dir=/media/videos ; where the Open dialog starts, remembered automatically
+    last_open_dir=/media/videos ; where the Open dialogs start, remembered automatically
 
     [tmdb]
     api_key=...                 ; overridden by the TMDB_API_KEY environment variable
@@ -53,7 +53,9 @@ level above, which you can also change in Edit > Preferences. To override it for
 cd into the tagmkv directory and run tagmkv.py 
 point it at some MKV files and you can set the metadata as presented in the UI. [CTRL+S] will save to the mkvfile.
 
-Files and folders can be given on the command line. A folder is searched one level deep (subfolders are not entered)
+Files and folders can be given on the command line, or opened from the File menu: File > Open File... (Ctrl+O) picks
+one or more .mkv files, and File > Open Folder... (Ctrl+Shift+O) opens a whole folder, such as a season of a TV show,
+and next starts in the folder above it so the next season is one click away. A folder is searched one level deep (subfolders are not entered)
 and the Matroska files in it are opened; subtitles, images and other files there are skipped. Files are checked by
 their contents, not their extension, so a file named .mkv that isn't Matroska is skipped with a warning.
 

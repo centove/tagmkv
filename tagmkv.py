@@ -1120,6 +1120,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             lambda date: self.media_file_edit_tag('DATE_RELEASED', date.toString('yyyy-MM-dd')))
         self.media_file_genre_tag.textEdited.connect(self.media_file_genre_tag_edited)
         self.actionOpenFiles.triggered.connect(self.files_dialog)
+        self.actionOpenFolder.triggered.connect(self.folder_dialog)
         self.actionSaveFile.triggered.connect(self.save_file)
         self.actionCloseFile.triggered.connect(self.close_file)
         self.actionQuit.triggered.connect(self.close)
@@ -1196,6 +1197,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         """Theme icons for the menu items and buttons, see standard_icon."""
         icons = {
             self.actionOpenFiles: ('document-open', SP.SP_DialogOpenButton),
+            self.actionOpenFolder: ('folder-open', 'document-open-folder', SP.SP_DirOpenIcon),
             self.actionSaveFile: ('document-save', SP.SP_DialogSaveButton),
             self.actionSaveAllFiles: ('document-save-all', 'document-save', SP.SP_DialogSaveButton),
             self.actionCloseFile: ('document-close', 'window-close', SP.SP_DialogCloseButton),
@@ -1880,6 +1882,20 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.current_path = os.path.dirname(os.path.abspath(files[0]))
         set_setting('paths/last_open_dir', self.current_path)
         self.open_files(files)
+
+    def folder_dialog(self):
+        """
+        Open the Matroska files in a folder, such as a season of a TV show. The folder goes to open_files like one given
+        on the command line, so it is searched in the background the same way. The dialog next starts in the folder
+        above it, where the other seasons are.
+        """
+        folder = QFileDialog.getExistingDirectory(self, 'Open Folder', self.current_path)
+        if not folder:
+            return
+        folder = os.path.abspath(folder)
+        self.current_path = os.path.dirname(folder) or folder
+        set_setting('paths/last_open_dir', self.current_path)
+        self.open_files([folder])
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Tag Media files with metadata from the Internet.')

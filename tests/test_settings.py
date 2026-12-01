@@ -226,6 +226,53 @@ def test_cancelled_open_keeps_the_last_folder(window, tmp_path, monkeypatch):
     assert tagmkv.get_setting('paths/last_open_dir') == str(tmp_path)
 
 
+def test_open_folder_opens_the_chosen_folder(window, tmp_path, monkeypatch):
+    """The folder goes to open_files whole, so the background loader searches it like a command line folder."""
+    season = tmp_path / 'Show' / 'Season 01'
+    season.mkdir(parents=True)
+    tagmkv.set_setting('paths/last_open_dir', str(tmp_path))
+    win = window()
+    asked = []
+    opened = []
+
+    def get_existing_directory(parent, caption, directory):
+        asked.append(directory)
+        return str(season)
+    monkeypatch.setattr(tagmkv.QFileDialog, 'getExistingDirectory', get_existing_directory)
+    monkeypatch.setattr(win, 'open_files', opened.append)
+
+    win.actionOpenFolder.trigger()
+    assert asked == [str(tmp_path)]
+    assert opened == [[str(season)]]
+    # Next time it starts in the show's folder, next to the other seasons.
+    assert win.current_path == str(season.parent)
+    assert tagmkv.get_setting('paths/last_open_dir') == str(season.parent)
+
+
+def test_cancelled_open_folder_does_nothing(window, tmp_path, monkeypatch):
+    tagmkv.set_setting('paths/last_open_dir', str(tmp_path))
+    win = window()
+    opened = []
+    monkeypatch.setattr(tagmkv.QFileDialog, 'getExistingDirectory', lambda *args: '')
+    monkeypatch.setattr(win, 'open_files', opened.append)
+    win.folder_dialog()
+    assert opened == []
+    assert tagmkv.get_setting('paths/last_open_dir') == str(tmp_path)
+
+
+def test_file_menu_has_open_file_and_open_folder(window):
+    win = window()
+    actions = win.menuFile.actions()
+    assert actions[:2] == [win.actionOpenFiles, win.actionOpenFolder]
+    assert win.actionOpenFiles.text() == '&Open File...'
+    assert win.actionOpenFolder.text() == 'Open &Folder...'
+    assert win.actionOpenFiles.shortcut().toString() == 'Ctrl+O'
+    assert win.actionOpenFolder.shortcut().toString() == 'Ctrl+Shift+O'
+    shortcuts = [a.shortcut().toString() for menu in (win.menuFile, win.menuEdit, win.menuView)
+                 for a in menu.actions() if not a.shortcut().isEmpty()]
+    assert len(shortcuts) == len(set(shortcuts))
+
+
 def test_missing_last_folder_falls_back_to_cwd(window, tmp_path):
     tagmkv.set_setting('paths/last_open_dir', str(tmp_path / 'unplugged-drive'))
     assert window().current_path == os.getcwd()
@@ -325,7 +372,7 @@ def test_preferences_is_in_the_edit_menu(window):
 def test_menu_items_and_buttons_have_icons(window):
     """Qt's built-in icons stand in where there is no icon theme, as in the offscreen tests."""
     win = window()
-    for item in (win.actionOpenFiles, win.actionSaveFile, win.actionSaveAllFiles, win.actionCloseFile,
+    for item in (win.actionOpenFiles, win.actionOpenFolder, win.actionSaveFile, win.actionSaveAllFiles, win.actionCloseFile,
                  win.actionQuit, win.actionPreferences, win.media_file_metadata_lookup_btn,
                  win.media_file_remove_cast_member, win.media_file_delete_crew_member, win.media_file_reset_genre,
                  win.log_window.clear_button):
