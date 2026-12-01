@@ -1278,6 +1278,8 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         files are opening.
         """
         self.load_file_label = QtWidgets.QLabel()
+        # The label's whole text, before it is shortened to fit.
+        self.examining_text = ''
         self.load_file_label.setMinimumWidth(100)
         self.load_file_label.setMaximumWidth(400)
         self.load_progress_bar = QtWidgets.QProgressBar()
@@ -1865,9 +1867,10 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
     def show_examining(self, path):
         """Show 'Examining <file name>' (no folder) in the status bar, shortened in the middle if it doesn't fit."""
-        text = f'Examining {os.path.basename(path)}'
+        self.examining_text = f'Examining {os.path.basename(path)}'
         metrics = self.load_file_label.fontMetrics()
-        self.load_file_label.setText(metrics.elidedText(text, Qt.ElideMiddle, self.load_file_label.maximumWidth()))
+        self.load_file_label.setText(metrics.elidedText(self.examining_text, Qt.ElideMiddle,
+                                                        self.load_file_label.maximumWidth()))
         self.load_file_label.setToolTip(path)
         self.load_file_label.show()
 
@@ -1887,8 +1890,14 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
     def load_finished(self):
         log.debug("Background load finished")
+        # `finished` is sent from the end of the Worker's run(), so its thread may not have let go of the Worker yet.
+        # Wait for that (a moment at most: the load pool runs nothing else) before dropping our reference, so the
+        # last one goes here and the Worker's signals object is deleted on this, the thread it belongs to. Deleting
+        # it on the worker thread can crash the app.
+        self.load_pool.waitForDone()
         self.load_cancel = None
         self.load_worker = None
+        self.examining_text = ''
         self.load_file_label.clear()
         self.load_file_label.setToolTip('')
         self.load_file_label.hide()

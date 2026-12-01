@@ -237,7 +237,8 @@ def test_status_bar_shows_the_file_being_examined(window, tmdb, movie_dir, mkvex
 
     def init(self, file):
         # What the status bar says while this file's tags are read.
-        shown.append((win.load_file_label.text(), win.load_file_label.isHidden()))
+        # (The label itself may hold a shortened copy, depending on the font.)
+        shown.append((win.examining_text, win.load_file_label.isHidden()))
         real_init(self, file)
 
     monkeypatch.setattr(tagmkv.MediaFile, '__init__', init)
@@ -246,13 +247,16 @@ def test_status_bar_shows_the_file_being_examined(window, tmdb, movie_dir, mkvex
     assert shown == [('Examining Behind the Scenes.mka', False),
                      ('Examining The Poseidon Adventure (2005).mkv', False)]
     # Cleared and hidden once the load is done.
-    assert win.load_file_label.text() == '' and win.load_file_label.isHidden()
+    assert win.examining_text == '' and win.load_file_label.text() == '' and win.load_file_label.isHidden()
 
 
 def test_examining_shows_the_name_without_the_folder(window, tmdb):
     win = window()
     win.show_examining('/media/storage/Videos/Movies/B/Blade Runner (1982).mkv')
-    assert win.load_file_label.text() == 'Examining Blade Runner (1982).mkv'
+    assert win.examining_text == 'Examining Blade Runner (1982).mkv'
+    metrics = win.load_file_label.fontMetrics()
+    assert win.load_file_label.text() == metrics.elidedText(win.examining_text, tagmkv.Qt.ElideMiddle,
+                                                            win.load_file_label.maximumWidth())
     assert win.load_file_label.toolTip() == '/media/storage/Videos/Movies/B/Blade Runner (1982).mkv'
 
 
@@ -261,7 +265,8 @@ def test_a_long_name_is_shortened_to_fit(window, tmdb):
     name = 'A Very Long Movie Title ' * 20 + '(1999).mkv'
     win.show_examining('/media/' + name)
     text = win.load_file_label.text()
-    assert text.startswith('Examining') and text.endswith('.mkv') and '\u2026' in text
+    assert win.examining_text == 'Examining ' + name
+    assert '\u2026' in text and text.endswith('.mkv')
     assert win.load_file_label.fontMetrics().horizontalAdvance(text) <= win.load_file_label.maximumWidth()
 
 
