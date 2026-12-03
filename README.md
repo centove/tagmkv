@@ -61,10 +61,11 @@ away. A folder is searched one level deep (subfolders are not entered)
 and the Matroska files in it are opened; subtitles, images and other files there are skipped. Files are checked by
 their contents, not their extension, so a file named .mkv that isn't Matroska is skipped with a warning.
 
-Files are opened in the background, so the window stays usable while a big folder loads. Each file appears in the
-list as soon as its tags are read. The status bar shows the file being examined and how far along it is, and its
-Cancel button stops the load (files already opened stay open). Files opened while a load is running are opened after
-it.
+Files are opened in the background, so the window stays usable while a big folder loads. Folders are searched and
+tags read a few at a time, so a whole library (`./tagmkv.py /media/Movies/*/*`) opens quickly. Each file appears in
+the list as soon as its tags are read. The status bar shows the file being examined and how far along it is, and its
+Cancel button stops the load (files already opened stay open). Files opened from the Open dialog while a load is
+running jump ahead of it.
 
     ./tagmkv.py "/media/Movies/P/The Poseidon Adventure (2005)" Other.Movie.2001.mkv
 
