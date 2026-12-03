@@ -69,6 +69,14 @@ running jump ahead of it.
 
     ./tagmkv.py "/media/Movies/P/The Poseidon Adventure (2005)" Other.Movie.2001.mkv
 
+Several files can be worked on at once. Ctrl-click or Shift-click in the file list to select them: File > Save
+(Ctrl+S) then saves every selected file, and Lookup looks each one up on TMDB in turn, showing the file it is on and
+asking you to pick a match when there is more than one. Skip in that dialog leaves a file as it is, Cancel (or the
+Stop button beside Lookup) stops after the current file. File > Save All saves every file with unsaved changes.
+Previous and Next beside Lookup (Alt+Left and Alt+Right, also in the View menu) walk back and forth through the
+selected files, or through the whole list when one file or none is selected. Edits are kept in each file as you
+make them, so moving to another file loses nothing; they are written when the file is saved.
+
 This works for me and my layout, feel free to modify and send pull requests for enhancements/fixes.
 
 

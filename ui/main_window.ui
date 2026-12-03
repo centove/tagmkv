@@ -220,6 +220,9 @@
     </item>
     <item row="0" column="0" rowspan="4">
      <widget class="QListView" name="media_file_view">
+      <property name="selectionMode">
+       <enum>QAbstractItemView::ExtendedSelection</enum>
+      </property>
       <property name="sizePolicy">
        <sizepolicy hsizetype="Minimum" vsizetype="Expanding">
         <horstretch>0</horstretch>

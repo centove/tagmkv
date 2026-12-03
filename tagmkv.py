@@ -637,8 +637,16 @@ class MediaFileModel(QtCore.QAbstractListModel):
 #
 ### Search Results dialog.
 class SearchResults(QDialog):
-    def __init__(self, results, tmdb):
-        super(SearchResults, self).__init__()
+    # exec_() returns this when Skip is pressed, besides QDialog.Accepted and QDialog.Rejected.
+    Skipped = 2
+
+    def __init__(self, results, tmdb, parent=None, file_name=None, can_skip=False):
+        """
+        `file_name` goes in the title, so it is clear which file the results are for. With `can_skip` (looking up
+        several files) there is a Skip button that leaves this file alone and goes on to the next, while Cancel stops
+        the whole lookup.
+        """
+        super(SearchResults, self).__init__(parent)
         self.w = loadUi(os.path.join(APP_DIR, 'ui', 'tmdb_lookup_results.ui'), self)
         self.tmdb = tmdb
         self.tmdb_config = Configuration().info()
@@ -659,7 +667,16 @@ class SearchResults(QDialog):
         self.ResultsList.itemDoubleClicked.connect(self.ResultListPicked)
         # 9 Times out of ten the first result is the one we want, so lets select that automatically
         self.ResultsList.setCurrentRow(0)
-        self.w.show()
+        if file_name:
+            self.setWindowTitle(f'Pick a match for {file_name}')
+        self.skip_button = None
+        if can_skip:
+            self.skip_button = self.buttonBox.addButton('Skip', QtWidgets.QDialogButtonBox.ActionRole)
+            self.skip_button.setToolTip('Leave this file as it is and go on to the next one')
+            self.skip_button.clicked.connect(lambda: self.done(self.Skipped))
+            cancel = self.buttonBox.button(QtWidgets.QDialogButtonBox.Cancel)
+            if cancel:
+                cancel.setToolTip('Stop looking up files')
 
     def getSelectedResult(self):
         selected = self.ResultsList.item(self.ResultsList.currentRow())
@@ -1175,11 +1192,14 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.movie_genres = self.load_genres('movie_genres')
         # A key typed into the key dialog, saved once TMDB has accepted it.
         self.entered_api_key = None
+        # The files still to look up while a lookup runs, None when none is running. See start_lookup.
+        self.lookup_queue = None
 
         self.setup_menus()
         self.setup_icons()
         self.setup_scrolling_form()
         self.setup_log_window()
+        self.setup_navigation()
         self.setup_load_progress()
         self.restore_window_state()
 
@@ -1194,7 +1214,9 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.media_file_tvshow_frame.setEnabled(False)
         self.media_file_media_types.setEnabled(False)
         ## Signal Connections
-        self.media_file_view.selectionModel().selectionChanged.connect(self.media_file_view_row_changed)
+        # The metadata view shows the list's current file. With several files selected that is the one last clicked,
+        # or the one Previous and Next have moved to.
+        self.media_file_view.selectionModel().currentChanged.connect(self.media_file_view_row_changed)
         self.media_file_genre_list.itemClicked.connect(self.media_file_genre_list_item_clicked)
         self.media_file_media_types.activated.connect(self.media_file_media_types_activated)
         # Manual edits
@@ -1212,6 +1234,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.actionOpenFiles.triggered.connect(self.files_dialog)
         self.actionOpenFolder.triggered.connect(self.folder_dialog)
         self.actionSaveFile.triggered.connect(self.save_file)
+        self.actionSaveAllFiles.triggered.connect(self.save_all_files)
         self.actionCloseFile.triggered.connect(self.close_file)
         self.actionQuit.triggered.connect(self.close)
 
@@ -1353,6 +1376,117 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         if checked and not self.log_dock_sized:
             self.log_dock_sized = True
             self.resizeDocks([self.log_window], [self.LOG_DOCK_HEIGHT], Qt.Vertical)
+
+    def setup_navigation(self):
+        """
+        Previous and Next, to walk through the files without going back to the list: buttons beside Lookup, with the
+        file's place shown between them, and View menu items with Alt+Left and Alt+Right as shortcuts. They walk the
+        selected files when several are selected, otherwise the whole list. Also the Stop button that stops a lookup of
+        several files, shown only while one runs.
+        """
+        self.actionPreviousFile = QtWidgets.QAction(standard_icon('go-previous', SP.SP_ArrowLeft), '&Previous File', self)
+        self.actionPreviousFile.setShortcut('Alt+Left')
+        self.actionPreviousFile.triggered.connect(lambda: self.step_file(-1))
+        self.actionNextFile = QtWidgets.QAction(standard_icon('go-next', SP.SP_ArrowRight), '&Next File', self)
+        self.actionNextFile.setShortcut('Alt+Right')
+        self.actionNextFile.triggered.connect(lambda: self.step_file(1))
+        self.menuView.addSeparator()
+        self.menuView.addAction(self.actionPreviousFile)
+        self.menuView.addAction(self.actionNextFile)
+
+        self.previous_file_btn = QtWidgets.QPushButton(self.actionPreviousFile.icon(), 'Previous')
+        self.previous_file_btn.setObjectName('previous_file_btn')
+        self.previous_file_btn.setToolTip('Show the previous file (Alt+Left)')
+        self.previous_file_btn.clicked.connect(self.actionPreviousFile.trigger)
+        self.file_position_label = QtWidgets.QLabel()
+        self.file_position_label.setObjectName('file_position_label')
+        self.file_position_label.setAlignment(Qt.AlignCenter)
+        self.file_position_label.setMinimumWidth(70)
+        self.next_file_btn = QtWidgets.QPushButton(self.actionNextFile.icon(), 'Next')
+        self.next_file_btn.setObjectName('next_file_btn')
+        self.next_file_btn.setToolTip('Show the next file (Alt+Right)')
+        self.next_file_btn.clicked.connect(self.actionNextFile.trigger)
+        self.lookup_stop_btn = QtWidgets.QPushButton(standard_icon('process-stop', SP.SP_BrowserStop), 'Stop')
+        self.lookup_stop_btn.setObjectName('lookup_stop_btn')
+        self.lookup_stop_btn.setToolTip('Stop looking up files once the current one is done')
+        self.lookup_stop_btn.clicked.connect(self.stop_lookup)
+        self.lookup_stop_btn.hide()
+
+        buttons = self.button_frame.layout()
+        buttons.insertWidget(0, self.previous_file_btn)
+        buttons.insertWidget(1, self.file_position_label)
+        buttons.insertWidget(2, self.next_file_btn)
+        buttons.insertSpacing(3, 16)
+        buttons.addWidget(self.lookup_stop_btn)
+
+        selection = self.media_file_view.selectionModel()
+        selection.currentChanged.connect(self.update_navigation)
+        selection.selectionChanged.connect(self.update_navigation)
+        for signal in (self.model.rowsInserted, self.model.rowsRemoved, self.model.layoutChanged,
+                       self.model.modelReset):
+            signal.connect(self.update_navigation)
+        self.update_navigation()
+
+    def navigation_rows(self):
+        """
+        The rows Previous and Next walk, in list order, and whether they are the selection: the selected files when
+        several are selected, otherwise every file in the list.
+        """
+        rows = sorted({index.row() for index in self.media_file_view.selectionModel().selectedIndexes()})
+        if len(rows) > 1:
+            return rows, True
+        return list(range(len(self.model.mediafiles))), False
+
+    @staticmethod
+    def neighbour_row(rows, current, step):
+        """The row in `rows` (sorted) after `current` (step 1) or before it (step -1), or None at the end."""
+        if step > 0:
+            return next((row for row in rows if row > current), None)
+        return next((row for row in reversed(rows) if row < current), None)
+
+    def current_row(self):
+        index = self.media_file_view.selectionModel().currentIndex()
+        return index.row() if index.isValid() and index.row() < len(self.model.mediafiles) else -1
+
+    def step_file(self, step):
+        """
+        Show the next (step 1) or previous (step -1) file. Walking the selection keeps it as it is and moves only the
+        current file; walking the whole list moves the selection along with it. Edits need no saving first: each one
+        is recorded in its file as it is made, and stays there, unsaved, until the file is saved.
+        """
+        if self.is_looking_up():
+            return False
+        rows, in_selection = self.navigation_rows()
+        row = self.neighbour_row(rows, self.current_row(), step)
+        if row is None:
+            return False
+        self.show_row(row, keep_selection=in_selection)
+        return True
+
+    def show_row(self, row, keep_selection):
+        index = self.model.index(row, 0)
+        flags = QItemSelectionModel.NoUpdate if keep_selection else QItemSelectionModel.ClearAndSelect
+        self.media_file_view.selectionModel().setCurrentIndex(index, flags)
+        self.media_file_view.scrollTo(index)
+
+    def update_navigation(self, *args):
+        """Enable Previous and Next only where there is a file to go to, and show the current file's place."""
+        rows, in_selection = self.navigation_rows()
+        current = self.current_row()
+        idle = not self.is_looking_up()
+        has_previous = idle and self.neighbour_row(rows, current, -1) is not None
+        has_next = idle and self.neighbour_row(rows, current, 1) is not None
+        for widget in (self.actionPreviousFile, self.previous_file_btn):
+            widget.setEnabled(has_previous)
+        for widget in (self.actionNextFile, self.next_file_btn):
+            widget.setEnabled(has_next)
+        if current in rows:
+            text = f'{rows.index(current) + 1} of {len(rows)}'
+            tip = 'The file shown, among the selected files' if in_selection else 'The file shown, among all the files'
+        else:
+            text, tip = '', ''
+        self.file_position_label.setText(text)
+        self.file_position_label.setToolTip(tip)
 
     def setup_load_progress(self):
         """
@@ -1637,9 +1771,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             crew_tags.append({'job': job, 'person': crew_member['name']})
         return crew_tags
 
-    def media_file_fill_show_tags(self, show):
-        index = self.media_file_view.selectionModel().currentIndex()
-        file  = self.model.mediafiles[index.row()]
+    def media_file_fill_show_tags(self, file, show):
         tags = file.metadata['tags']
         tags['show'] = show['name']
         tags['summary'] = show['overview']
@@ -1657,14 +1789,9 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         tags['date_released'] = episode_details['air_date']
         tags['cast'] = self.media_file_fill_cast_tags(file, episode_details['credits']['cast'])
         tags['crew'] = self.media_file_fill_crew_tags(file, episode_details['credits']['crew'])
-        file.changes = True
-        self.update_metadata_display(file.metadata)
-        log.debug("Lookup finished, lookups enabled")
-        self.media_file_metadata_lookup_btn.setEnabled(True)
+        self.media_file_filled(file)
 
-    def media_file_fill_movie_tags(self, movie):
-        index = self.media_file_view.selectionModel().currentIndex()
-        file  = self.model.mediafiles[index.row()]
+    def media_file_fill_movie_tags(self, file, movie):
         tags  = file.metadata['tags']
         tags['tmdb_id'] = movie['id']
         tags['tmdb'] = f"movie/{movie['id']}"
@@ -1678,88 +1805,207 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         tags['date_released'] = movie['release_date']
         tags['cast'] = self.media_file_fill_cast_tags(file, movie['credits']['cast'])
         tags['crew'] = self.media_file_fill_crew_tags(file, movie['credits']['crew'])
+        self.media_file_filled(file)
+
+    def media_file_filled(self, file):
+        """A lookup filled in `file`'s tags: mark it changed, and show them if it is the file on screen."""
         file.changes = True
-        self.update_metadata_display(file.metadata)
-        log.debug("Lookup finished, lookups enabled")
-        self.media_file_metadata_lookup_btn.setEnabled(True)
+        if file in self.model.mediafiles:
+            self.media_file_changed(file)
+        if file is self.current_media_file():
+            self.update_metadata_display(file.metadata)
 
     #
-    # Metadata searchs/functions
+    # Metadata searchs/functions. A lookup works through a list of files, one at a time (see start_lookup), so the
+    # same code looks up the one file shown or every file selected.
     #
-    def media_file_lookup_tvshow(self):
-        log.debug("TV lookup started, lookups disabled")
-        self.media_file_metadata_lookup_btn.setEnabled(False)
-        term = self.media_file_tvshow.text()
-        if term:
-            tv = TV()
-            results = tv.search(term)
-            if results['total_results'] == 1:
-                tmdb_id = results[0]['id']
-                show = tv.details(tmdb_id)
-                self.media_file_fill_show_tags(show)
-            else:
-                self.resultsDialog = SearchResults(results, self.tmdb)
-                self.resultsDialog.buttonBox.accepted.connect(self.media_file_selected_show)
-                self.resultsDialog.buttonBox.rejected.connect(self.search_dialog_cancel)
-
-    def media_file_selected_show(self):
-        item = self.resultsDialog.getSelectedResult()
-        tmdb_id = item.data(Qt.UserRole)['id']
-        tv = TV()
-        show = tv.details(tmdb_id)
-        self.media_file_fill_show_tags(show)
-
-    def media_file_lookup_movie(self):
-        log.debug("Movie lookup started, lookups disabled")
-        self.media_file_metadata_lookup_btn.setEnabled(False)
-        term = self.media_file_title.text()
-        if term:
-            search = Search()
-            try:
-                results = search.movies(term, adult = True)
-            except TMDbException:
-                log.warning("No movie found for %r", term)
-                return
-            if results['total_results'] == 1:
-                movie = Movie()
-                details = movie.details(results[0]['id'], append_to_response='credits')
-                self.media_file_fill_movie_tags(details)
-            else:
-                self.resultsDialog = SearchResults(results, self.tmdb)
-                self.resultsDialog.buttonBox.accepted.connect(self.media_file_selected_movie)
-                self.resultsDialog.buttonBox.rejected.connect(self.search_dialog_cancel)
-
-    def media_file_selected_movie(self):
-        item = self.resultsDialog.getSelectedResult()
-        tmdb_id = item.data(Qt.UserRole)['id']
-        movie = Movie()
-        details = movie.details(tmdb_id, append_to_response = 'credits')
-        self.media_file_fill_movie_tags(details)
-
-    def search_dialog_cancel(self):
+    def choose_result(self, file, results, can_skip):
+        """
+        The search result to fill `file` from: the only one when there is just one, otherwise the one picked in the
+        search results dialog. Returns None when there are no results, 'skip' when Skip was pressed and 'cancel' when
+        the dialog was cancelled.
+        """
+        results = list(results)
+        if not results:
+            return None
+        if len(results) == 1:
+            return results[0]
+        dialog = SearchResults(results, self.tmdb, self, file_name=file.metadata['file_name'], can_skip=can_skip)
+        answer = dialog.exec_()
+        if answer == QDialog.Accepted:
+            item = dialog.getSelectedResult()
+            return item.data(Qt.UserRole) if item is not None else None
+        if answer == SearchResults.Skipped:
+            return 'skip'
         log.debug("Search results dialog cancelled")
-        self.media_file_metadata_lookup_btn.setEnabled(True)
+        return 'cancel'
+
+    def lookup_file(self, file, can_skip=False):
+        """
+        Look `file` up on TMDB by its show name (TV) or title (movie) and fill in its tags. Returns 'filled',
+        'not_found', 'unsupported' (a media type with no lookup), 'skip' or 'cancel' (see choose_result).
+        """
+        tags = file.metadata['tags']
+        try:
+            media_type = int(tags.get('media_type'))
+        except (TypeError, ValueError):
+            media_type = 0
+        if media_type == 10:
+            term = (tags.get('show') or '').strip()
+            if not term:
+                log.warning("Not looking up %s: it has no show name", file.metadata['file_name'])
+                return 'not_found'
+            log.debug("TV lookup of %r for %s", term, file.metadata['file_name'])
+            tv = TV()
+            choice = self.choose_result(file, tv.search(term), can_skip)
+            if choice is None:
+                log.warning("No TV show found for %r", term)
+                return 'not_found'
+            if choice in ('skip', 'cancel'):
+                return choice
+            self.media_file_fill_show_tags(file, tv.details(choice['id']))
+        elif media_type == 9:
+            term = (tags.get('title') or '').strip()
+            if not term:
+                log.warning("Not looking up %s: it has no title", file.metadata['file_name'])
+                return 'not_found'
+            log.debug("Movie lookup of %r for %s", term, file.metadata['file_name'])
+            try:
+                results = Search().movies(term, adult = True)
+            except TMDbException:
+                results = []
+            choice = self.choose_result(file, results, can_skip)
+            if choice is None:
+                log.warning("No movie found for %r", term)
+                return 'not_found'
+            if choice in ('skip', 'cancel'):
+                return choice
+            self.media_file_fill_movie_tags(file, Movie().details(choice['id'], append_to_response='credits'))
+        else:
+            log.warning("No metadata lookup for %s (%s)", file.metadata['file_name'],
+                        MediaFile.media_types.get(media_type, media_type))
+            return 'unsupported'
+        return 'filled'
+
+    def is_looking_up(self):
+        return self.lookup_queue is not None
+
+    def start_lookup(self, files):
+        """
+        Look up `files` one after the other. Each file is shown while it is looked up, and the search results dialog
+        comes up for it when TMDB finds more than one match. With several files the dialog has a Skip button, and the
+        Stop button beside Lookup (or Cancel in the dialog) stops the lookup after the file it is on. Each step runs
+        from the event loop, so the window stays usable between files.
+        """
+        if self.is_looking_up() or not files:
+            return False
+        self.lookup_queue = list(files)
+        self.lookup_total = len(files)
+        self.lookup_count = 0
+        self.lookup_filled = 0
+        self.lookup_stopped = False
+        self.lookup_note = None
+        log.info("Looking up %d file(s)", self.lookup_total)
+        self.media_file_metadata_lookup_btn.setEnabled(False)
+        self.lookup_stop_btn.setEnabled(True)
+        self.lookup_stop_btn.setVisible(self.lookup_total > 1)
+        self.update_navigation()
+        QTimer.singleShot(0, self.lookup_next)
+        return True
+
+    def lookup_next(self):
+        if not self.is_looking_up():
+            return
+        if self.lookup_stopped or not self.lookup_queue:
+            self.finish_lookup()
+            return
+        file = self.lookup_queue.pop(0)
+        if file not in self.model.mediafiles:
+            # Closed since the lookup started.
+            QTimer.singleShot(0, self.lookup_next)
+            return
+        self.lookup_count += 1
+        if self.lookup_total > 1:
+            # Show the file being looked up, without changing which files are selected.
+            self.show_row(self.model.mediafiles.index(file), keep_selection=True)
+            self.statusbar.showMessage(
+                f'Looking up {self.lookup_count} of {self.lookup_total}: {file.metadata["file_name"]}')
+        else:
+            self.statusbar.showMessage(f'Looking up {file.metadata["file_name"]}...')
+        try:
+            outcome = self.lookup_file(file, can_skip=self.lookup_total > 1)
+        except Exception as err:
+            log.exception("Lookup of %s failed", file.file)
+            outcome = 'failed'
+            if self.lookup_total == 1:
+                QMessageBox.warning(self, 'Lookup failed', f'Could not look up {file.metadata["file_name"]}.\n\n{err}')
+        if outcome == 'filled':
+            self.lookup_filled += 1
+        elif outcome == 'not_found':
+            self.lookup_note = f'No match found on TMDB for {file.metadata["file_name"]}.'
+        elif outcome == 'cancel':
+            self.lookup_stopped = True
+        elif outcome == 'unsupported' and self.lookup_total == 1:
+            name = self.media_file_media_types.itemText(self.media_file_media_types.findData(
+                int(file.metadata['tags'].get('media_type') or 0)))
+            QMessageBox.critical(self, "Error", f"No metadata lookup for {name or 'this type'} implemented.",
+                                 QMessageBox.Ok)
+        QTimer.singleShot(0, self.lookup_next)
+
+    def stop_lookup(self):
+        """Stop the running lookup once the file it is on is done. Returns True if one was running."""
+        if not self.is_looking_up():
+            return False
+        self.lookup_stopped = True
+        self.lookup_stop_btn.setEnabled(False)
+        self.statusbar.showMessage('Stopping the lookup...')
+        return True
+
+    def finish_lookup(self):
+        stopped = self.lookup_stopped and bool(self.lookup_queue)
+        self.lookup_queue = None
+        self.lookup_stop_btn.hide()
+        self.media_file_metadata_lookup_btn.setEnabled(self.tmdb is not None)
+        self.update_navigation()
+        if self.lookup_total > 1:
+            message = f'Filled in {self.lookup_filled} of {self.lookup_total} file(s).'
+            if stopped:
+                message = f'Lookup stopped after {self.lookup_count} of {self.lookup_total} file(s). ' \
+                          f'Filled in {self.lookup_filled}.'
+            log.info(message)
+            self.statusbar.showMessage(message, 10000)
+        elif self.lookup_note:
+            self.statusbar.showMessage(self.lookup_note, 10000)
+        else:
+            self.statusbar.clearMessage()
+        log.debug("Lookup finished, lookups enabled")
 
 #
 # Signals
 #
-    def media_file_view_row_changed(self, selected, deslected):
-        indexes = selected.indexes()
-        if indexes:
-            index = indexes[0]
-            file = self.model.mediafiles[index.row()]
-            self.media_file_file_path.setText(file.metadata['file_path'])
-            self.media_file_media_types.setEnabled(True)
-            self.update_metadata_display(file.get_media_file_metadata())
-            if self.tmdb:
-                self.button_frame.setEnabled(True)
+    def media_file_view_row_changed(self, current, previous=None):
+        file = self.current_media_file()
+        if file is None:
+            self.clear_metadata_display()
+            return
+        self.media_file_file_path.setText(file.metadata['file_path'])
+        self.media_file_media_types.setEnabled(True)
+        self.update_metadata_display(file.get_media_file_metadata())
+        if self.tmdb:
+            self.button_frame.setEnabled(True)
 
-    # The file the metadata widgets are showing, or None.
+    # The file the metadata widgets are showing (the list's current file), or None.
     def current_media_file(self):
-        indexes = self.media_file_view.selectionModel().selectedIndexes()
-        if not indexes:
-            return None
-        return self.model.mediafiles[indexes[0].row()]
+        row = self.current_row()
+        return self.model.mediafiles[row] if row >= 0 else None
+
+    def selected_media_files(self):
+        """The selected files in list order, or the file shown when none is selected. What Save, Lookup and Close act on."""
+        rows = sorted({index.row() for index in self.media_file_view.selectionModel().selectedIndexes()})
+        files = [self.model.mediafiles[row] for row in rows if row < len(self.model.mediafiles)]
+        if not files and self.current_media_file() is not None:
+            files = [self.current_media_file()]
+        return files
 
     # Redraw a file's entry in the list so it shows as changed.
     def media_file_changed(self, file):
@@ -1810,17 +2056,9 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             self.media_file_changed(file)
         self.select_genres(genres)
 
-    def media_file_metadata_lookup (self):
-        media_type_name = self.media_file_media_types.currentText()
-        media_type = self.media_file_media_types.itemData(self.media_file_media_types.currentIndex())
-        log.debug("Metadata lookup for %s", media_type_name)
-        self.media_file_metadata_lookup_btn.setEnabled(False)
-        if media_type == 10:
-            self.media_file_lookup_tvshow()
-        elif media_type == 9:
-            self.media_file_lookup_movie()
-        else:
-            QMessageBox.critical(self, "Error", f"No metadata lookup for {media_type_name} implemented.", QMessageBox.Ok)
+    def media_file_metadata_lookup(self):
+        """Look up the selected files, see start_lookup."""
+        self.start_lookup(self.selected_media_files())
 
     #
     # Save the tags.
@@ -1841,6 +2079,15 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         Write the global tags and the segment title to the file. Returns True on success; on failure the file keeps
         its unsaved state and the user is shown the mkvpropedit output.
         '''
+        ok, output = self.write_tags_quietly(mediafile)
+        if not ok:
+            QMessageBox.warning(self, "Save failed",
+                                f"Tags for {os.path.basename(mediafile.file)} were not saved.\n\n{output}",
+                                QMessageBox.Ok)
+        return ok
+
+    def write_tags_quietly(self, mediafile):
+        '''Write the tags as write_tags does, without a message box on failure. Returns (ok, mkvpropedit output).'''
         log.info("Saving tags to %s", mediafile.file)
         xml = mediafile.GenerateXML()
         fd, tmp_file = tempfile.mkstemp(suffix='.xml')
@@ -1859,26 +2106,56 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             os.remove(tmp_file)
         if not ok:
             log.error("%s not saved: %s", mediafile.file, output)
-            QMessageBox.warning(self, "Save failed",
-                                f"Tags for {os.path.basename(mediafile.file)} were not saved.\n\n{output}",
-                                QMessageBox.Ok)
-            return False
+            return False, output
         mediafile.changes = False
-        self.model.layoutChanged.emit()
-        return True
+        if mediafile in self.model.mediafiles:
+            self.media_file_changed(mediafile)
+        return True, output
 
     def save_file(self):
-        for index in self.media_file_view.selectedIndexes():
-            self.write_tags(self.model.mediafiles[index.row()])
+        """Save the selected files (File > Save)."""
+        return self.save_files(self.selected_media_files())
+
+    def save_all_files(self):
+        """Save every file with unsaved changes (File > Save All)."""
+        files = [file for file in self.model.mediafiles if file.changes]
+        if not files:
+            self.statusbar.showMessage('No unsaved changes.', 5000)
+            return 0
+        return self.save_files(files)
+
+    def save_files(self, files):
+        """
+        Write the tags of each of `files`. One file that fails gets its own message as before; with several, the save
+        carries on past a failure and the files not saved are listed together at the end. Returns how many were saved.
+        """
+        if not files:
+            return 0
+        if len(files) == 1:
+            return 1 if self.write_tags(files[0]) else 0
+        failed = []
+        for count, file in enumerate(files, 1):
+            self.statusbar.showMessage(f'Saving {count} of {len(files)}: {file.metadata["file_name"]}')
+            ok, output = self.write_tags_quietly(file)
+            if not ok:
+                failed.append((file, output))
+        saved = len(files) - len(failed)
+        self.statusbar.showMessage(f'Saved {saved} of {len(files)} file(s).', 10000)
+        if failed:
+            details = '\n\n'.join(f'{os.path.basename(file.file)}:\n{output}' for file, output in failed)
+            box = QMessageBox(QMessageBox.Warning, 'Save failed',
+                              f'{len(failed)} of {len(files)} file(s) were not saved. Their changes are kept.',
+                              QMessageBox.Ok, self)
+            box.setDetailedText(details)
+            box.exec_()
+        return saved
 
     #
     # Close the currently selected file
     #
     def close_file(self):
-        indexes = self.media_file_view.selectedIndexes()
         to_close = []
-        for index in indexes:
-            file  = self.model.mediafiles[index.row()]
+        for file in self.selected_media_files():
             if file.changes:
                 button = QMessageBox.warning(self, "Unsaved Tags!", f"{os.path.basename(file.file)} has unsaved changes to the tags save them?", 
                                           QMessageBox.Discard | QMessageBox.Save, defaultButton=QMessageBox.Discard)
@@ -1888,7 +2165,8 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             to_close.append(file)
         if not to_close:
             return
-        self.media_file_view.clearSelection()
+        # Clears the current file too, so nothing is left pointing at a row about to go.
+        self.media_file_view.selectionModel().clear()
         for file in to_close:
             self.model.mediafiles.remove(file)
         self.model.layoutChanged.emit()
@@ -2020,8 +2298,8 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
     def open_complete(self):
         """Select the last file in the list, unless something is already selected."""
         indexes = self.media_file_view.selectedIndexes()
-        if indexes:
-            # Something selected. leave it be.
+        if indexes or self.current_media_file() is not None:
+            # Something selected or shown. leave it be.
             return
         file_count = self.model.rowCount(QModelIndex())
         if not file_count:
