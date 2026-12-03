@@ -7,6 +7,7 @@ import logging
 import threading
 
 import pytest
+from PyQt5 import QtCore
 from PyQt5.QtWidgets import QApplication
 
 import tagmkv
@@ -198,14 +199,9 @@ def test_docked_log_window_does_not_squeeze_the_form(window):
     win.actionShowLog.trigger()
     QApplication.processEvents()
     assert win.log_window.isVisible()
-    # The form keeps the room it needs and scrolls, so the Lookup button can still be reached.
+    # The form keeps the room it needs and scrolls instead, so no widget overlaps another.
     assert form_fits(win)
     assert win.form_scroll.verticalScrollBar().maximum() > 0
-    win.form_scroll.ensureWidgetVisible(win.media_file_metadata_lookup_btn)
-    QApplication.processEvents()
-    button = win.media_file_metadata_lookup_btn
-    top_left = button.mapTo(win.form_scroll.viewport(), button.rect().topLeft())
-    assert win.form_scroll.viewport().rect().contains(top_left)
 
 
 def test_log_window_opens_short(window):
@@ -224,3 +220,57 @@ def test_form_needs_no_scrolling_when_there_is_room(window):
     QApplication.processEvents()
     assert form_fits(win)
     assert win.form_scroll.verticalScrollBar().maximum() == 0
+
+
+def lookup_in_view(win):
+    """True when the whole Lookup button is on screen: inside the window, above the log dock and not scrolled away."""
+    button = win.media_file_metadata_lookup_btn
+    if not button.isVisible():
+        return False
+    rect = QtCore.QRect(button.mapTo(win, QtCore.QPoint(0, 0)), button.size())
+    if not win.rect().contains(rect):
+        return False
+    return not (win.log_window.isVisible() and rect.intersects(win.log_window.geometry()))
+
+
+def test_lookup_stays_in_view_with_the_log_docked(window):
+    win = window()
+    win.resize(935, 700)
+    win.show()
+    win.actionShowLog.trigger()
+    QApplication.processEvents()
+    assert win.form_scroll.verticalScrollBar().maximum() > 0
+    # In view without scrolling, and still in view with the form scrolled either way.
+    assert lookup_in_view(win)
+    win.form_scroll.verticalScrollBar().setValue(win.form_scroll.verticalScrollBar().maximum())
+    QApplication.processEvents()
+    assert lookup_in_view(win)
+
+
+def test_lookup_stays_in_view_with_a_tall_saved_dock(window):
+    """A dock left tall, as a layout saved before the form scrolled could be, still leaves the form and Lookup room."""
+    win = window()
+    win.resize(935, 918)
+    win.show()
+    win.actionShowLog.trigger()
+    win.resizeDocks([win.log_window], [800], QtCore.Qt.Vertical)
+    win.close()
+    again = window()
+    again.show()
+    QApplication.processEvents()
+    assert again.log_window.isVisible()
+    assert again.form_scroll.height() >= tagmkv.MainWindow.FORM_MIN_SIZE[1]
+    assert lookup_in_view(again)
+
+
+def test_log_window_docks_below_the_action_bar(window):
+    win = window()
+    win.resize(935, 918)
+    win.show()
+    win.actionShowLog.trigger()
+    QApplication.processEvents()
+    bar = QtCore.QRect(win.action_bar.mapTo(win, QtCore.QPoint(0, 0)), win.action_bar.size())
+    button = QtCore.QRect(win.media_file_metadata_lookup_btn.mapTo(win, QtCore.QPoint(0, 0)),
+                          win.media_file_metadata_lookup_btn.size())
+    assert bar.contains(button)
+    assert win.log_window.geometry().top() >= bar.bottom()
