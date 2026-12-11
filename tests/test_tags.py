@@ -166,8 +166,18 @@ def test_episode_round_trip(episode, media_file):
     assert tags['tmdb_id'] == '1396'
 
 
-def test_season_zero_is_left_out(episode):
-    fill(episode, season=0, summary='', show='Breaking Bad')
+def test_season_zero_is_written(episode, media_file):
+    # Season 0 holds the specials, it is a real season number.
+    fill(episode, season=0, episode=1)
+    xml = episode.GenerateXML()
+    assert simple(level(parse(xml), 60), 'PART_NUMBER') == ['0']
+    tags = read_back(xml, media_file, 'x.mkv')
+    assert tags['season'] == 0 and tags['episode'] == 1
+
+
+@pytest.mark.parametrize('season', [None, '', '  ', 'n/a'])
+def test_missing_season_is_left_out(episode, season):
+    fill(episode, season=season, summary='', show='Breaking Bad')
     root = parse(episode.GenerateXML())
     assert [t.findtext('Targets/TargetTypeValue') for t in root.findall('Tag')] == ['70', '50']
 
@@ -300,3 +310,171 @@ def test_empty_tag_file_keeps_filename_defaults(media_file, mkvextract):
     tags = media_file('Breaking.Bad.S01E02.mkv').metadata['tags']
     assert tags['show'] == 'Breaking Bad'
     assert 'tmdb' not in tags
+
+
+#
+# Tags tagmkv does not edit are kept
+#
+FOREIGN_MOVIE = '''<Tags>
+  <Tag><Targets><TargetTypeValue>70</TargetTypeValue><TargetType>COLLECTION</TargetType></Targets>
+    <Simple><Name>TITLE</Name><String>The Matrix Collection</String></Simple></Tag>
+  <Tag><Targets><TargetTypeValue>50</TargetTypeValue><TargetType>MOVIE</TargetType></Targets>
+    <Simple><Name>TITLE</Name><String>The Matrix</String></Simple>
+    <Simple><Name>IMDB</Name><String>tt0133093</String></Simple>
+    <Simple><Name>COMMENT</Name><String>ripped by me</String></Simple>
+    <Simple><Name>DIRECTOR</Name><String>The Wachowskis</String></Simple>
+    <Simple><Name>COVER</Name><Binary>AAEC</Binary></Simple></Tag>
+  <Tag><Targets><TargetTypeValue>30</TargetTypeValue><TargetType>CHAPTER</TargetType></Targets>
+    <Simple><Name>TITLE</Name><String>Opening</String></Simple></Tag>
+</Tags>'''
+
+
+def test_movie_in_a_collection_stays_a_movie(media_file):
+    tags = read_back(FOREIGN_MOVIE, media_file, 'The Matrix (1999).mkv')
+    assert tags['media_type'] == '9'
+    assert 'show' not in tags
+    assert tags['title'] == 'The Matrix'
+
+
+def test_tags_tagmkv_does_not_edit_are_kept(media_file):
+    mediafile = media_file('The Matrix (1999).mkv')
+    mediafile.read_tags(ET.fromstring(FOREIGN_MOVIE))
+    mediafile.set_tag('TITLE', 'The Matrix (Remastered)')
+    root = parse(mediafile.GenerateXML())
+    collection = level(root, 70)
+    assert simple(collection, 'TITLE') == ['The Matrix Collection']
+    assert collection.findtext('Targets/TargetType') == 'COLLECTION'
+    movie = level(root, 50)
+    assert simple(movie, 'TITLE') == ['The Matrix (Remastered)']
+    assert simple(movie, 'IMDB') == ['tt0133093']
+    assert simple(movie, 'COMMENT') == ['ripped by me']
+    assert simple(movie, 'DIRECTOR') == ['The Wachowskis']
+    assert [s.findtext('Binary') for s in movie.findall('Simple') if s.findtext('Name') == 'COVER'] == ['AAEC']
+    assert simple(level(root, 30), 'TITLE') == ['Opening']
+
+
+def test_edited_tags_are_not_kept_twice(media_file):
+    mediafile = media_file('The Matrix (1999).mkv')
+    mediafile.read_tags(ET.fromstring(FOREIGN_MOVIE))
+    mediafile.metadata['tags']['crew'] = []
+    movie = level(parse(mediafile.GenerateXML()), 50)
+    assert simple(movie, 'TITLE') == ['The Matrix']
+    assert simple(movie, 'DIRECTOR') == []
+
+
+def test_switching_a_show_to_a_movie_drops_the_show_levels(episode, media_file):
+    mediafile = media_file('x.mkv')
+    mediafile.read_tags(ET.fromstring(episode.GenerateXML()))
+    mediafile.set_tag('MEDIA_TYPE', 9)
+    root = parse(mediafile.GenerateXML())
+    assert [t.findtext('Targets/TargetTypeValue') for t in root.findall('Tag')] == ['50']
+
+
+def test_show_content_type_is_read(episode, media_file):
+    xml = episode.GenerateXML()
+    assert simple(level(parse(xml), 70), 'CONTENT_TYPE') == ['TV Show']
+    mediafile = media_file('x.mkv')
+    mediafile.read_tags(ET.fromstring(xml))
+    assert mediafile.extra_tags == []
+
+
+#
+# Languages
+#
+TWO_LANGUAGES = '''<Tags><Tag><Targets><TargetTypeValue>50</TargetTypeValue></Targets>
+  <Simple><Name>TITLE</Name><String>Amélie</String><TagLanguage>eng</TagLanguage></Simple>
+  <Simple><Name>TITLE</Name><String>Le Fabuleux Destin</String><TagLanguage>fre</TagLanguage>
+    <TagDefault>0</TagDefault></Simple>
+</Tag></Tags>'''
+
+
+FRENCH_FIRST = '''<Tags><Tag><Targets><TargetTypeValue>50</TargetTypeValue></Targets>
+  <Simple><Name>TITLE</Name><String>Le Fabuleux Destin</String><TagLanguage>fre</TagLanguage>
+    <TagDefault>0</TagDefault></Simple>
+  <Simple><Name>TITLE</Name><String>Amélie</String><TagLanguage>eng</TagLanguage></Simple>
+</Tag></Tags>'''
+
+
+@pytest.mark.parametrize('xml', [TWO_LANGUAGES, FRENCH_FIRST])
+def test_default_language_is_read(media_file, xml):
+    assert read_back(xml.encode(), media_file, 'x.mkv')['title'] == 'Amélie'
+
+
+def test_english_wins_over_an_earlier_other_language(media_file):
+    xml = '''<Tags><Tag><Targets><TargetTypeValue>50</TargetTypeValue></Targets>
+      <Simple><Name>TITLE</Name><String>Die Welt</String><TagLanguageBCP47>de</TagLanguageBCP47></Simple>
+      <Simple><Name>TITLE</Name><String>The World</String><TagLanguageBCP47>en-GB</TagLanguageBCP47></Simple>
+    </Tag></Tags>'''
+    assert read_back(xml.encode(), media_file, 'x.mkv')['title'] == 'The World'
+
+
+def test_only_language_is_read(media_file):
+    xml = '''<Tags><Tag><Targets><TargetTypeValue>50</TargetTypeValue></Targets>
+      <Simple><Name>TITLE</Name><String>千と千尋の神隠し</String><TagLanguage>jpn</TagLanguage></Simple>
+    </Tag></Tags>'''
+    assert read_back(xml.encode(), media_file, 'x.mkv')['title'] == '千と千尋の神隠し'
+
+
+def test_other_languages_are_kept(media_file):
+    mediafile = media_file('x.mkv')
+    mediafile.read_tags(ET.fromstring(TWO_LANGUAGES.encode()))
+    mediafile.set_tag('TITLE', 'Amelie')
+    movie = level(parse(mediafile.GenerateXML()), 50)
+    assert simple(movie, 'TITLE') == ['Amelie', 'Le Fabuleux Destin']
+    french = movie.findall('Simple')[-1]
+    assert french.findtext('TagLanguage') == 'fre' and french.findtext('TagDefault') == '0'
+
+
+#
+# Characters XML cannot hold
+#
+def test_control_characters_are_dropped(movie, media_file):
+    fill(movie, description='Line\x0bbreak\x00 here', title='Tab\there')
+    xml = movie.GenerateXML()
+    tags = read_back(xml, media_file, 'x.mkv')
+    assert tags['description'] == 'Linebreak here'
+    assert tags['title'] == 'Tab\there'
+
+
+def test_value_of_only_control_characters_is_not_written(movie):
+    fill(movie, subtitle='\x01\x02')
+    assert simple(level(parse(movie.GenerateXML()), 50), 'SUBTITLE') == []
+
+
+#
+# Reading damaged or hostile XML
+#
+def test_malformed_xml_is_a_warning(media_file, mkvextract, caplog):
+    mkvextract.xml = b'<Tags><Tag><Simple>'
+    tags = media_file('Breaking.Bad.S01E02.mkv').metadata['tags']
+    assert tags['show'] == 'Breaking Bad'
+    assert any(r.levelname == 'WARNING' and 'malformed' in r.getMessage() for r in caplog.records)
+
+
+def test_empty_tag_file_is_not_a_warning(media_file, mkvextract, caplog):
+    mkvextract.xml = b''
+    media_file('x.mkv')
+    assert not [r for r in caplog.records if r.levelname == 'WARNING']
+
+
+def test_external_entities_are_not_loaded(media_file, mkvextract, tmp_path, caplog):
+    secret = tmp_path / 'secret.txt'
+    secret.write_text('do not read me')
+    mkvextract.xml = f'''<?xml version="1.0"?>
+      <!DOCTYPE Tags [<!ENTITY e SYSTEM "file://{secret}">]>
+      <Tags><Tag><Targets><TargetTypeValue>50</TargetTypeValue></Targets>
+        <Simple><Name>TITLE</Name><String>&e;</String></Simple></Tag></Tags>'''
+    mediafile = media_file('Some Movie.mkv')
+    assert 'do not read me' not in str(mediafile.metadata['tags'])
+    assert b'do not read me' not in mediafile.GenerateXML()
+    assert any(r.levelname == 'WARNING' for r in caplog.records)
+
+
+def test_internal_entities_are_written_back_as_text(media_file, mkvextract):
+    mkvextract.xml = '''<?xml version="1.0"?>
+      <!DOCTYPE Tags [<!ENTITY i "inner">]>
+      <Tags><Tag><Targets><TargetTypeValue>50</TargetTypeValue></Targets>
+        <Simple><Name>COMMENT</Name><String>a &i; b</String></Simple></Tag></Tags>'''
+    xml = media_file('Some Movie.mkv').GenerateXML()
+    assert b'&i;' not in xml
+    assert simple(level(parse(xml), 50), 'COMMENT') == ['a inner b']

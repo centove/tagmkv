@@ -292,8 +292,8 @@ def test_status_bar_shows_the_file_being_examined(window, tmdb, movie_dir, mkvex
 
     def show(path):
         real_show(path)
-        # (The label itself may hold a shortened copy, depending on the font.)
-        shown.append((win.examining_text, win.load_file_label.isHidden()))
+        # examining_text holds the whole name, the label a copy shortened to fit, depending on the font.
+        shown.append((win.examining_text, win.load_file_label.text(), win.load_file_label.isHidden()))
 
     monkeypatch.setattr(win, 'show_examining', show)
     win.open_files([str(movie_dir)])
@@ -301,8 +301,8 @@ def test_status_bar_shows_the_file_being_examined(window, tmdb, movie_dir, mkvex
     # The label shortens a name that is too wide for it, and how wide a name is depends on the fonts installed.
     label = win.load_file_label
     fit = lambda text: label.fontMetrics().elidedText(text, tagmkv.Qt.ElideMiddle, label.maximumWidth())
-    assert shown == [(fit('Examining Behind the Scenes.mka'), False),
-                     (fit('Examining The Poseidon Adventure (2005).mkv'), False)]
+    names = ['Examining Behind the Scenes.mka', 'Examining The Poseidon Adventure (2005).mkv']
+    assert shown == [(name, fit(name), False) for name in names]
     # Cleared and hidden once the load is done.
     assert win.examining_text == '' and win.load_file_label.text() == '' and win.load_file_label.isHidden()
 

@@ -3,6 +3,7 @@ Shared test setup. The tests import tagmkv.py directly, so they need PyQt5 and t
 need a display, a network connection to TMDB, or mkvtoolnix: no window is created, TMDB is never called, and
 mkvextract is replaced with a stub.
 """
+import gc
 import os
 import sys
 
@@ -22,6 +23,17 @@ def isolated_settings(tmp_path, monkeypatch):
     monkeypatch.delenv('TMDB_API_KEY', raising=False)
     QSettings.setPath(QSettings.IniFormat, QSettings.UserScope, str(tmp_path / 'config'))
     return tmp_path / 'config'
+
+
+@pytest.fixture(autouse=True)
+def collect_qt_garbage():
+    """
+    Collect each test's garbage on the GUI thread when it ends. A closed window left in a reference cycle is otherwise
+    freed by whichever thread next triggers Python's garbage collector, and a later test that reads files on worker
+    threads can then delete Qt widgets off the GUI thread, which crashes Qt.
+    """
+    yield
+    gc.collect()
 
 
 @pytest.fixture

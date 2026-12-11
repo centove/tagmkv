@@ -190,7 +190,9 @@ def test_mkvpropedit_path_is_used(window, mkvextract, monkeypatch):
     tagmkv.set_setting('tools/mkvpropedit', '/opt/mkvtoolnix/mkvpropedit')
     mediafile = tagmkv.MediaFile('/media/videos/Blade Runner (1982).mkv')
     assert win.write_tags(mediafile)
-    assert [cmd[0] for cmd in calls[-2:]] == ['/opt/mkvtoolnix/mkvpropedit'] * 2
+    assert calls[-1][0] == '/opt/mkvtoolnix/mkvpropedit'
+    # The tags and the title go in one run.
+    assert '--tags' in calls[-1] and '--edit' in calls[-1]
 
 
 # Things the window remembers.
