@@ -5,5 +5,4 @@
 # system package, not a pip one. See the README.
 PyQt5
 tmdbv3api
-lxml
-xmltodict
+lxml>=5

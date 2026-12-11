@@ -16,7 +16,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import tempfile
 import shutil
-import xmltodict
+import copy
 import argparse, traceback
 import html
 import logging
@@ -275,6 +275,39 @@ def crew_tag_name(job):
 
 
 #
+# Reading and writing the tag XML.
+#
+# The XML comes from mkvextract, but the file it was extracted from may come from anywhere: parse it without
+# network access, the DTD or external entities. Internal entities are expanded (libxml2 limits how far), so no
+# entity reference is copied into the XML we write back.
+TAG_XML_PARSER = ET.XMLParser(resolve_entities='internal', no_network=True, load_dtd=False, huge_tree=False)
+
+# Characters XML 1.0 does not allow. lxml refuses text holding them, so they are dropped before writing.
+XML_INVALID_CHARS = re.compile('[^\u0009\u000A\u000D\u0020-\uD7FF\uE000-\uFFFD\U00010000-\U0010FFFF]')
+
+# Languages read in preference to others when a tag is given in several: undetermined and English.
+PREFERRED_LANGUAGES = ('und', 'eng', 'en')
+
+
+def parse_tag_xml(source):
+    """Parse the tag XML in `source` (a file name or file object) and return the root element."""
+    return ET.parse(source, TAG_XML_PARSER).getroot()
+
+
+def xml_safe(text):
+    """`text` without the characters XML cannot hold."""
+    return XML_INVALID_CHARS.sub('', text)
+
+
+def is_preferred_language(simple):
+    """True if a SimpleTag is a default tag in English or no particular language."""
+    if (simple.findtext('TagDefault') or '1').strip() == '0':
+        return False
+    language = (simple.findtext('TagLanguageBCP47') or simple.findtext('TagLanguage') or 'und').strip().lower()
+    return language in PREFERRED_LANGUAGES or language.startswith('en-')
+
+
+#
 # The MediaFile class, represents a media file.
 #
 class MediaFile():
@@ -301,6 +334,8 @@ class MediaFile():
         self.metadata = {'file_path': os.path.dirname(file), 'file_name': os.path.basename(file),
                          'tags': {'cast': [], 'genres': [], 'crew': []}}
         self.changes = False
+        # SimpleTags read from the file that tagmkv does not edit, written back as they are. See read_tags.
+        self.extra_tags = []
 
         # get some sane defaults for the file.
         self.parse_filename(os.path.basename(file))
@@ -410,10 +445,14 @@ class MediaFile():
             except OSError as err:
                 log.warning("Could not read tags from %s: %s", self.file, err)
                 return
-            try:
-                root = ET.parse(temp_file).getroot()
-            except ET.XMLSyntaxError:
+            # mkvextract writes nothing at all for a file without global tags.
+            if os.path.getsize(temp_file) == 0:
                 log.info("No tag data in %s", self.file)
+                return
+            try:
+                root = parse_tag_xml(temp_file)
+            except ET.XMLSyntaxError as err:
+                log.warning("Could not read tags from %s: the tag XML is malformed: %s", self.file, err)
                 return
         finally:
             os.remove(temp_file)
@@ -423,23 +462,43 @@ class MediaFile():
     # Read the tags extracted from the file into metadata['tags']. Understands the show (70), season (60) and
     # movie/episode (50) levels, as well as the flat layout older versions of tagmkv wrote.
     #
+    # Level 70 is only read as the show when the file is laid out as a TV episode (it has a season tag or an EPISODE
+    # target): for a movie the spec uses level 70 for the collection the movie belongs to.
+    #
+    # Where a tag is given in several languages, the default English or undetermined one is read. Every SimpleTag that
+    # is not read (other languages, tags tagmkv does not edit, levels it does not use) is kept in self.extra_tags so
+    # GenerateXML writes it back unchanged.
+    #
     def read_tags(self, root):
         found = {'cast': [], 'crew': [], 'genres': []}
+        self.extra_tags = []
+        tv_layout = self.is_tv_layout(root)
         for tag in root.findall('Tag'):
-            level = (tag.findtext('Targets/TargetTypeValue') or '').strip()
-            level = int(level) if level.isdigit() else TARGET_ITEM
-            for simple in tag.findall('Simple'):
-                name = (simple.findtext('Name') or '').strip()
+            level = self.tag_level(tag)
+            simples = tag.findall('Simple')
+            preferred = {self.simple_name(simple) for simple in simples if is_preferred_language(simple)}
+            extras = []
+            for simple in simples:
+                name = self.simple_name(simple)
                 value = simple.findtext('String')
-                if not name or value is None:
+                if not name:
                     continue
-                if level >= TARGET_COLLECTION:
-                    self.read_show_tag(found, name, value)
-                elif level >= TARGET_SEASON:
-                    if name == 'PART_NUMBER':
-                        found['season'] = self.to_int(value)
-                elif level == TARGET_ITEM:
-                    self.read_item_tag(found, name, value, simple)
+                read = False
+                if value is not None and (name not in preferred or is_preferred_language(simple)):
+                    if level == TARGET_COLLECTION and tv_layout:
+                        read = self.read_show_tag(found, name, value)
+                    elif level == TARGET_SEASON and tv_layout:
+                        if name == 'PART_NUMBER':
+                            found['season'] = self.to_int(value)
+                            read = True
+                    elif level == TARGET_ITEM:
+                        read = self.read_item_tag(found, name, value, simple)
+                if not read:
+                    extras.append(copy.deepcopy(simple))
+            if extras:
+                targets = tag.find('Targets')
+                targets = copy.deepcopy(targets) if targets is not None else ET.Element('Targets')
+                self.extra_tags.append((level, targets, extras))
         if not found['cast']:
             del found['cast']
         if not found['crew']:
@@ -454,31 +513,75 @@ class MediaFile():
             found['media_type'] = str(10)
         self.metadata['tags'].update(found)
 
+    @staticmethod
+    def tag_level(tag):
+        """The TargetTypeValue of a Tag element. The spec's default, 50, when it has none."""
+        level = (tag.findtext('Targets/TargetTypeValue') or '').strip()
+        return int(level) if level.isdigit() else TARGET_ITEM
+
+    @staticmethod
+    def simple_name(simple):
+        return (simple.findtext('Name') or '').strip()
+
+    @classmethod
+    def is_tv_layout(cls, root):
+        """True if the tags describe a TV episode: a season tag, or an EPISODE at level 50."""
+        for tag in root.findall('Tag'):
+            level = cls.tag_level(tag)
+            target_type = (tag.findtext('Targets/TargetType') or '').strip().upper()
+            if level == TARGET_SEASON or (level == TARGET_ITEM and target_type == 'EPISODE'):
+                return True
+        return False
+
+    def content_type_to_media_type(self, value):
+        for media_type, media_name in self.media_types.items():
+            if media_name.lower() == value.strip().lower():
+                return str(media_type)
+        return None
+
+    #
+    # read_show_tag and read_item_tag return True if they read the tag. A tag they do not read is kept as it is.
+    #
     def read_show_tag(self, found, name, value):
         if name == 'TITLE':
             found['show'] = value
         elif name in ('SUMMARY', 'DESCRIPTION', 'SYNOPSIS'):
-            found.setdefault('summary', value)
+            if 'summary' in found:
+                return False
+            found['summary'] = value
         elif name == 'GENRE':
             found['genres'] += self.media_file_unpack_genres(value)
         elif name == 'TMDB':
             found['tmdb'] = value
+        elif name == 'CONTENT_TYPE':
+            media_type = self.content_type_to_media_type(value)
+            if media_type is None:
+                return False
+            found['media_type'] = media_type
+        else:
+            return False
+        return True
 
     def read_item_tag(self, found, name, value, simple):
         if name == 'TITLE':
             found['title'] = value
         elif name == 'PART_NUMBER':
             found['episode'] = self.to_int(value)
-        elif name in ('DESCRIPTION', 'SUMMARY', 'DATE_RELEASED', 'SUBTITLE'):
+        elif name in ('DESCRIPTION', 'DATE_RELEASED', 'SUBTITLE'):
             found[name.lower()] = value
+        elif name == 'SUMMARY':
+            # Shown in the UI, but only written for a TV show, at level 70. Keep it here as it is.
+            found.setdefault('summary', value)
+            return False
         elif name == 'GENRE':
             found['genres'] += self.media_file_unpack_genres(value)
         elif name == 'TMDB':
             found.setdefault('tmdb', value)
         elif name == 'CONTENT_TYPE':
-            for media_type, media_name in self.media_types.items():
-                if media_name.lower() == value.strip().lower():
-                    found['media_type'] = str(media_type)
+            media_type = self.content_type_to_media_type(value)
+            if media_type is None:
+                return False
+            found['media_type'] = media_type
         elif name in ('MEDIA_TYPE', '_MEDIA_TYPE'):
             # Written by older versions of tagmkv.
             found.setdefault('media_type', value)
@@ -496,8 +599,12 @@ class MediaFile():
             found['cast'].append(actor)
         elif name not in NON_CREW_ITEM_TAGS:
             job = LEGACY_CREW_TAGS.get(name, name)
-            if job in CREW_TAGS or job.startswith('_'):
-                found['crew'].append({'job': job, 'person': value})
+            if job not in CREW_TAGS and not job.startswith('_'):
+                return False
+            found['crew'].append({'job': job, 'person': value})
+        else:
+            return False
+        return True
 
     @staticmethod
     def to_int(value):
@@ -535,9 +642,12 @@ class MediaFile():
     def add_simple_tag(parent, name, value, children=()):
         if value is None or str(value).strip() == '':
             return None
+        value = xml_safe(str(value))
+        if value.strip() == '':
+            return None
         simple = ET.SubElement(parent, 'Simple')
-        ET.SubElement(simple, 'Name').text = name
-        ET.SubElement(simple, 'String').text = str(value)
+        ET.SubElement(simple, 'Name').text = xml_safe(name)
+        ET.SubElement(simple, 'String').text = value
         for child_name, child_value in children:
             MediaFile.add_simple_tag(simple, child_name, child_value)
         return simple
@@ -550,6 +660,36 @@ class MediaFile():
         if target_type:
             ET.SubElement(targets, 'TargetType').text = target_type
         return tag
+
+    @staticmethod
+    def part_number(value):
+        """A season or episode number to write, or None if there is none. 0 is a number: season 0 holds the specials."""
+        try:
+            return int(str(value).strip())
+        except ValueError:
+            return None
+
+    #
+    # Put the SimpleTags read_tags kept back in. They go in the tag we wrote at the same level, or in a tag of their
+    # own if we wrote none there. A kept tag that would compete with one we wrote (same name, also the default
+    # language) is left out: the value we wrote replaces it.
+    #
+    def add_extra_tags(self, root):
+        written = {self.tag_level(tag): tag for tag in root.findall('Tag')}
+        for level, targets, simples in self.extra_tags:
+            tag = written.pop(level, None)
+            if tag is None:
+                tag = ET.SubElement(root, 'Tag')
+                tag.append(copy.deepcopy(targets))
+                names = set()
+            else:
+                names = {self.simple_name(simple) for simple in tag.findall('Simple')}
+            for simple in simples:
+                if self.simple_name(simple) in names and is_preferred_language(simple):
+                    continue
+                tag.append(copy.deepcopy(simple))
+            if tag.find('Simple') is None:
+                root.remove(tag)
 
     #
     # Build the global tags. A movie is one tag at level 50 (MOVIE). A TV episode is split over the levels the
@@ -573,10 +713,10 @@ class MediaFile():
             self.add_simple_tag(show, 'TMDB', tags.get('tmdb'))
             self.add_simple_tag(show, 'CONTENT_TYPE', content_type)
             season = self.add_target_tag(root, TARGET_SEASON, 'SEASON')
-            self.add_simple_tag(season, 'PART_NUMBER', self.to_int(tags.get('season') or 0) or None)
+            self.add_simple_tag(season, 'PART_NUMBER', self.part_number(tags.get('season')))
             item = self.add_target_tag(root, TARGET_ITEM, 'EPISODE')
             self.add_simple_tag(item, 'TITLE', tags.get('title'))
-            self.add_simple_tag(item, 'PART_NUMBER', self.to_int(tags.get('episode') or 0) or None)
+            self.add_simple_tag(item, 'PART_NUMBER', self.part_number(tags.get('episode')))
         else:
             item = self.add_target_tag(root, TARGET_ITEM, 'MOVIE' if content_type == 'Movie' else None)
             self.add_simple_tag(item, 'TITLE', tags.get('title'))
@@ -595,6 +735,7 @@ class MediaFile():
         for tag in root.findall('Tag'):
             if tag.find('Simple') is None:
                 root.remove(tag)
+        self.add_extra_tags(root)
         # Generate the xml file.
         return ET.tostring(root, xml_declaration=True, pretty_print=True, encoding='UTF-8',
                              doctype='<!DOCTYPE Tags SYSTEM "matroskatags.dtd">')
@@ -2116,21 +2257,24 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
     def write_tags_quietly(self, mediafile):
         '''Write the tags as write_tags does, without a message box on failure. Returns (ok, mkvpropedit output).'''
         log.info("Saving tags to %s", mediafile.file)
-        xml = mediafile.GenerateXML()
-        fd, tmp_file = tempfile.mkstemp(suffix='.xml')
         try:
-            # GenerateXML returns bytes, write them as-is so mkvpropedit gets the exact XML.
-            with os.fdopen(fd, 'wb') as f:
-                f.write(xml)
-            ok, output = self.run_mkvpropedit(mediafile, ['--tags', 'global:' + tmp_file])
-            if ok:
-                log.debug("Tags written: %s", output)
-                ok, output = self.run_mkvpropedit(mediafile, ['--edit', 'info', '--set',
-                                                              f"title={mediafile.metadata['tags'].get('title', '')}"])
+            xml = mediafile.GenerateXML()
+        except ValueError as err:
+            ok, output = False, f"Could not build the tag XML: {err}"
+        else:
+            fd, tmp_file = tempfile.mkstemp(suffix='.xml')
+            try:
+                # GenerateXML returns bytes, write them as-is so mkvpropedit gets the exact XML.
+                with os.fdopen(fd, 'wb') as f:
+                    f.write(xml)
+                # One mkvpropedit run for the tags and the title, so a failure leaves neither half-written.
+                title = xml_safe(str(mediafile.metadata['tags'].get('title', '')))
+                ok, output = self.run_mkvpropedit(mediafile, ['--tags', 'global:' + tmp_file,
+                                                              '--edit', 'info', '--set', f"title={title}"])
                 if ok:
-                    log.debug("Title set: %s", output)
-        finally:
-            os.remove(tmp_file)
+                    log.debug("Tags and title written: %s", output)
+            finally:
+                os.remove(tmp_file)
         if not ok:
             log.error("%s not saved: %s", mediafile.file, output)
             return False, output
