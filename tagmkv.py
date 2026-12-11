@@ -280,7 +280,7 @@ def crew_tag_name(job):
 # The XML comes from mkvextract, but the file it was extracted from may come from anywhere: parse it without
 # network access, the DTD or external entities. Internal entities are expanded (libxml2 limits how far), so no
 # entity reference is copied into the XML we write back.
-TAG_XML_PARSER = ET.XMLParser(resolve_entities='internal', no_network=True, load_dtd=False, huge_tree=False)
+TAG_XML_PARSER_OPTIONS = dict(resolve_entities='internal', no_network=True, load_dtd=False, huge_tree=False)
 
 # Characters XML 1.0 does not allow. lxml refuses text holding them, so they are dropped before writing.
 XML_INVALID_CHARS = re.compile('[^\u0009\u000A\u000D\u0020-\uD7FF\uE000-\uFFFD\U00010000-\U0010FFFF]')
@@ -291,7 +291,8 @@ PREFERRED_LANGUAGES = ('und', 'eng', 'en')
 
 def parse_tag_xml(source):
     """Parse the tag XML in `source` (a file name or file object) and return the root element."""
-    return ET.parse(source, TAG_XML_PARSER).getroot()
+    # A new parser each time: files are read on several threads at once, and an lxml parser must not be shared.
+    return ET.parse(source, ET.XMLParser(**TAG_XML_PARSER_OPTIONS)).getroot()
 
 
 def xml_safe(text):
