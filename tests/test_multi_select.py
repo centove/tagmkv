@@ -252,6 +252,7 @@ def movies(monkeypatch):
         stub.dialogs.append((dialog.windowTitle(), dialog.skip_button is not None))
         return stub.answers.pop(0)
 
+    monkeypatch.setattr(tagmkv.ImportReview, 'exec_', lambda self: QDialog.Accepted)
     monkeypatch.setattr(tagmkv, 'Search', Search)
     monkeypatch.setattr(tagmkv, 'Movie', Movie)
     monkeypatch.setattr(tagmkv.SearchResults, 'exec_', exec_)
@@ -389,6 +390,7 @@ def test_tv_lookup_uses_the_files_own_show(window, media_file, monkeypatch):
         def details(self, show_id, season, episode, append_to_response=None):
             return {'name': f'Episode {episode}', 'overview': '', 'air_date': '2001-01-01',
                     'credits': {'cast': [], 'crew': []}}
+    monkeypatch.setattr(tagmkv.ImportReview, 'exec_', lambda self: QDialog.Accepted)
     monkeypatch.setattr(tagmkv, 'TV', TV)
     monkeypatch.setattr(tagmkv, 'Episode', Episode)
     select(win, 0, 1)
