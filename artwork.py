@@ -1,4 +1,4 @@
-"""Manage one unambiguous primary cover without touching other attachments."""
+"""Manage named Matroska artwork without touching other attachments."""
 import base64
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -11,7 +11,13 @@ from PyQt5 import QtCore, QtGui, QtWidgets as W
 from metadata_backup import identify
 
 MAX_BYTES = 16 * 1024 * 1024
-NAME = re.compile(r'(cover|poster)\.(jpg|jpeg|png)', re.I)
+ROLES = {'cover': 'Primary cover', 'poster2': 'Alternate poster 2', 'poster3': 'Alternate poster 3',
+         'backdrop': 'Background', 'small_cover': 'Thumbnail'}
+
+
+def matches_role(name, role):
+    stem = '(cover|poster)' if role == 'cover' else re.escape(role)
+    return re.fullmatch(stem + r'\.(jpg|jpeg|png)', name, re.I)
 
 
 def image_format(data):
@@ -46,11 +52,11 @@ class Cover:
                     description=self.description, uid=self.uid)
 
     @classmethod
-    def from_record(cls, record):
+    def from_record(cls, record, role='cover'):
         if record is None:
             return None
         if (not isinstance(record, dict) or not isinstance(record.get('name'), str)
-                or not NAME.fullmatch(record['name']) or not isinstance(record.get('data'), str)
+                or not matches_role(record['name'], role) or not isinstance(record.get('data'), str)
                 or not isinstance(record.get('description'), str)
                 or type(record.get('uid')) is not int or not 0 < record['uid'] < 2**64):
             raise ValueError('Invalid cover backup.')
@@ -59,9 +65,9 @@ class Cover:
         return cls(record['name'], data, record['description'], record['uid'])
 
 
-def read_cover(filename, merge, extract):
+def read_cover(filename, merge, extract, role='cover'):
     attachments = identify(merge, filename).get('attachments', [])
-    covers = [a for a in attachments if NAME.fullmatch(a['file_name'])]
+    covers = [a for a in attachments if matches_role(a['file_name'], role)]
     if not covers:
         return None
     if len(covers) != 1:
@@ -83,13 +89,13 @@ def read_cover(filename, merge, extract):
     return Cover(item['file_name'], data, item.get('description', ''), uid)
 
 
-def attachment_args(folder, previous, desired):
+def attachment_args(folder, previous, desired, role='cover'):
     if previous == desired:
         return []
     if desired is None:
         return ['--delete-attachment', f'={previous.uid}']
     fmt, _ = image_format(desired.data)
-    path = Path(folder) / ('image.' + fmt)
+    path = Path(folder) / (role + '.' + fmt)
     path.write_bytes(desired.data)
     args = ['--attachment-name', desired.name, '--attachment-mime-type',
             'image/jpeg' if fmt == 'jpg' else 'image/png',
@@ -105,8 +111,15 @@ class ArtworkDialog(W.QDialog):
     def __init__(self, parent, file):
         super().__init__(parent)
         self.setWindowTitle('Artwork — ' + file.metadata['file_name'])
-        self.cover = file.metadata['tags']['cover']
+        self.file = file
+        self.role = 'cover'
+        self.images = {'cover': file.metadata['tags']['cover']}
         layout = W.QVBoxLayout(self)
+        self.selector = W.QComboBox()
+        for key, label in ROLES.items():
+            self.selector.addItem(label, key)
+        self.selector.currentIndexChanged.connect(self.switch_role)
+        layout.addWidget(self.selector)
         self.preview = W.QLabel()
         self.preview.setAlignment(QtCore.Qt.AlignCenter)
         self.preview.setMinimumSize(400, 360)
@@ -122,13 +135,28 @@ class ArtworkDialog(W.QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
-        self.show_cover(self.cover)
+        self.show_cover(self.images[self.role])
+
+    def switch_role(self, index):
+        role = self.selector.itemData(index)
+        if role not in self.images:
+            try:
+                self.file.load_cover(role)
+            except (OSError, ValueError) as err:
+                self.selector.setCurrentIndex(self.selector.findData(self.role))
+                W.QMessageBox.warning(self, 'Cannot load artwork', str(err))
+                return
+            self.images[role] = self.file.metadata['tags'][role]
+        self.role = role
+        self.show_cover(self.images[role])
 
     def show_cover(self, cover):
-        self.cover = cover
+        if cover and not matches_role(cover.name, self.role):
+            cover = Cover(self.role + Path(cover.name).suffix, cover.data, cover.description)
+        self.images[self.role] = self.cover = cover
         self.remove.setEnabled(cover is not None)
         if cover is None:
-            self.preview.setText('No primary artwork')
+            self.preview.setText('No artwork in this slot')
             self.caption.setText('Choose a JPEG or PNG cover. Changes take effect on Save.')
         else:
             self.preview.setPixmap(QtGui.QPixmap.fromImage(image_format(cover.data)[1]))

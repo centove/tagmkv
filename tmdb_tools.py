@@ -22,11 +22,11 @@ def request(key, endpoint, **params):
         raise ValueError('Could not retrieve TMDB data. Check connectivity and try again.') from None
 
 
-def download(path):
+def download(path, size='w780'):
     if not re.fullmatch(r'/[a-zA-Z0-9_-]+\.(jpg|png)', path):
         raise ValueError('Invalid TMDB poster path.')
     try:
-        with requests.get('https://image.tmdb.org/t/p/w780' + path, stream=True,
+        with requests.get('https://image.tmdb.org/t/p/' + size + path, stream=True,
                           timeout=(5, 20), allow_redirects=False) as response:
             if response.status_code != 200:
                 raise ValueError(f'Poster download returned HTTP {response.status_code}.')
@@ -72,6 +72,19 @@ def fetch(parent, label, operation):
     return worker.result
 
 
+def rank_results(results, term, year):
+    """Prefer exact names and then release year, retaining TMDB order for ties."""
+    def normalize(text):
+        return re.sub(r'[\W_]+', '', (text or '').casefold())
+
+    def score(row):
+        names = [row.get(key) for key in ('name', 'title', 'original_name', 'original_title')]
+        date = row.get('release_date') or row.get('first_air_date') or ''
+        return normalize(term) in map(normalize, names), date[:4] == str(year)
+
+    return sorted(results, key=score, reverse=True)
+
+
 def choose_title(parent, key, kind, title):
     if not key:
         raise ValueError('Set a TMDB API key in Preferences first.')
@@ -80,7 +93,7 @@ def choose_title(parent, key, kind, title):
     if not ok or not term.strip():
         return
     data = fetch(parent, 'Searching TMDB…', lambda: request(key, 'search/' + kind, query=term.strip()))
-    results = data['results']
+    results = rank_results(data['results'], term, None)
     if not results:
         raise ValueError('No matching titles on TMDB.')
     labels = []
@@ -150,6 +163,9 @@ def matches(files, episodes, show):
     for file in files:
         tags = file.metadata['tags']
         number = tags.get('episode')
+        if file.metadata.get('multiple_episodes'):
+            yield file, {}, 'Multiple episodes in filename'
+            continue
         if file.read_error or number not in by_number:
             yield file, {}, 'Unreadable or unmatched'
             continue

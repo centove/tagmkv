@@ -1,5 +1,7 @@
 name: Build desktop packages
 on:
+  pull_request:
+    paths: ['packaging/**', '.github/workflows/packages.yml', 'requirements.txt']
   workflow_dispatch:
     inputs:
       version:
@@ -31,7 +33,7 @@ jobs:
       - run: python -m pip install -r requirements.txt pyinstaller==6.22.3
       - run: python packaging/build.py
         env:
-          TAGMKV_VERSION: ${{ inputs.version }}
+          TAGMKV_VERSION: ${{ inputs.version || '0.0.0' }}
       - uses: actions/upload-artifact@v4
         with:
           name: tagmkv-${{ matrix.os }}

@@ -398,3 +398,21 @@ def test_search_progress_shows_in_the_status_bar(window, tmdb):
     win.load_progress(('searching', 3, 250))
     assert (win.load_progress_bar.value(), win.load_progress_bar.maximum()) == (3, 250)
     assert win.statusbar.currentMessage() == 'Looking for Matroska files in 250 folders and files...'
+
+
+def test_large_load_groups_rows_in_order(app, monkeypatch):
+    names = [f'Film {i}.mkv' for i in range(100)]
+    monkeypatch.setattr(tagmkv, 'matroska_files', lambda paths, cancelled: paths)
+    monkeypatch.setattr(tagmkv, 'MediaFile', lambda name: name)
+    monkeypatch.setattr(tagmkv, 'monotonic', lambda: 0)
+    progress = Progress()
+    assert tagmkv.load_media_files(names, progress) == (100, 100, False)
+    batches = [event for event in progress.events if event[0] == 'batch']
+    assert [len(event[1]) for event in batches] == [32, 32, 32, 3]
+    model = tagmkv.MediaFileModel()
+    for event in progress.events:
+        if event[0] == 'loaded':
+            model.append(event[1])
+        elif event[0] == 'batch':
+            model.extend(event[1])
+    assert model.mediafiles == names

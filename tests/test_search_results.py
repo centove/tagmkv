@@ -1,6 +1,6 @@
 """
 The TMDB search results dialog must open with base PyQt5 alone: QtWebKit is not installed on many systems (Debian and
-Ubuntu's system PyQt5 among them). The poster is loaded over QtNetwork into a plain QLabel.
+Ubuntu's system PyQt5 among them). The poster is loaded on a worker thread into a plain QLabel.
 Uses Qt's offscreen platform and a file:// poster URL, so no display or network is needed.
 """
 import builtins

@@ -106,20 +106,30 @@ to work on the matching files together. These checks are advisory.
 **Edit > Edit Selected Files** (Ctrl+Shift+E) changes only the fields you check. Use `|` between
 genres and YYYY-MM-DD for release dates. Clearing a value asks for confirmation. A selection made
 entirely of TV episodes also offers show, show summary and season. Each file gets one undo step.
-The ordinary form still edits only the current file.
+Choose **Fill empty fields only** to preserve populated fields, including season zero.
+**Add genres to existing lists** keeps existing genres and ignores case when checking for duplicates.
+With both options selected, only empty genre lists receive additions.
+
+When opening 64 or more files, the first result appears immediately. Subsequent results reach the
+list in groups of up to 32, with a 50 ms grouping window. File order stays the same.
 
 **Edit > Custom Tags** edits additional text tags on the current movie or episode. Use unique
 names such as `IMDB` or `REVIEWER`. Repeated names, translations, binary data, nested tags and fields
 handled by the main editor are protected. Changes stay pending until Save.
 
-**Edit > Artwork** previews, adds, replaces or removes a primary cover on the current file.
+**Edit > Artwork** previews, adds, replaces or removes images on the current file.
+Switch slots to stage a primary cover, two alternate posters (poster2 and poster3), a background
+(backdrop) and a thumbnail (small_cover). Each slot uses its own attachment filename and extension.
 Choose a JPEG or PNG up to 16 MiB and 24 megapixels. The editor recognizes cover.jpg, cover.jpeg,
 cover.png and the equivalent poster names. It refuses ambiguous files with multiple primary covers.
 Other attachments are left alone. Apply stages the image in memory. Save writes and verifies it.
 
 Filename parsing recognizes episodes such as `Show.S2E103.Pilot`, `Show.2x103.Pilot` and
 `Show - Season 2 Episode 103 - Pilot`. Common release suffixes such as `2160p.WEB-DL.x265`
-are removed from inferred titles. Embedded metadata still takes precedence.
+are removed from inferred titles. Bracketed numbers such as `Show.[S01E03].Pilot` also work.
+Embedded metadata still takes precedence. Season matching skips multi-episode names such as
+`S01E03E04` and `S01E03-04`. Individual TMDB searches rank exact names first, then filename year,
+and show the release year and TMDB ID to distinguish remakes.
 
 ## TMDB artwork and season matching
 
@@ -154,7 +164,7 @@ Before each write, tagmkv automatically backs up the global tags and segment tit
 `mkvmerge -J` to read the segment identity and title. If the backup fails, the write is blocked.
 The ten most recent backups per file are kept locally under `backups/` beside `tagmkv.ini`.
 The JSON records contain the file path and metadata. When artwork changes, the backup also records
-the previous cover or its absence. Restoring a metadata-only backup leaves existing artwork alone.
+the previous image or its absence for each changed slot. Restoring a metadata-only backup leaves existing artwork alone.
 Backups do not contain video or audio.
 
 To roll back, select the file, choose **File > Restore Metadata Backup**, pick a UTC timestamp
@@ -173,8 +183,11 @@ Only a title edit changes the segment title. If a file has changed on disk since
 tagmkv stops before writing. Copy any pending edits you need before reopening the file.
 
 After writing, tagmkv checks the global tags, segment identity and title against the requested values.
-MKVToolNix warnings are logged. Failed verification leaves edits pending because the file may already
-have been modified. Inspect the file before continuing. Revert Changes only affects in-memory edits.
+MKVToolNix warnings are logged. If a write changes the file but fails or produces a mismatch,
+tagmkv attempts one verified restore from the pre-save backup. This requires a readable file,
+unchanged file identity, matching segment UID, an expected title and a stable post-write version.
+If recovery succeeds, edits remain pending for retry. If it fails or is unsafe, inspect the file
+before continuing. Revert Changes only affects in-memory edits.
 
 ## XML validation
 Keep `matroskatags.dtd` alongside `tagmkv.py`. Before saving, tagmkv validates the generated global tags
@@ -197,7 +210,8 @@ MKVToolNix on a temporary MKV and skips if either is unavailable. CI installs bo
 
 ## Desktop installers
 
-The **Build desktop packages** workflow runs manually in GitHub Actions. Provide a numeric version
+The **Build desktop packages** workflow runs on pull requests changing packaging, its workflow
+or runtime requirements. For manual runs in GitHub Actions, provide a numeric version
 such as `1.2.3`. It builds an unsigned Debian package, Windows setup executable and macOS disk image
 on native runners, then uploads workflow artifacts. It does not publish a release. Download only
 builds you trust. The Linux package depends on MKVToolNix. On Windows and macOS install MKVToolNix
@@ -211,4 +225,6 @@ or use the system hdiutil on macOS. Run from the root of the checkout.
 
 Set `TAGMKV_VERSION` to override the local default `0.0.0`. Output goes in `dist/`.
 The build runs `tagmkv --check-install` with Qt offscreen to verify the UI resources and DTD.
+It repeats this check from the extracted Debian package or mounted macOS disk image.
+On Windows, only GitHub Actions performs the silent install and checks the installed executable.
 Genre lists are now cached in the user's tagmkv settings. Old pickle files are ignored.
