@@ -201,6 +201,7 @@ def test_failed_files_are_listed_once_at_the_end(win, mkvpropedit, message_boxes
 
 
 def test_saving_one_file_still_reports_its_own_failure(win, mkvpropedit, message_boxes):
+    win.model.mediafiles[0].set_tag('TITLE', 'Edited')
     mkvpropedit.fail = {NAMES[0]}
     assert win.save_file() == 0
     assert len(message_boxes) == 1 and NAMES[0] in message_boxes[0]
@@ -395,3 +396,123 @@ def test_tv_lookup_uses_the_files_own_show(window, media_file, monkeypatch):
     run_lookup(win)
     assert searched == ['Show Name', 'Show Name']
     assert titles(win) == ['Episode 1', 'Episode 2']
+
+
+def test_quit_cancel_and_failed_save_keep_window_open(win, monkeypatch):
+    file = win.model.mediafiles[-1]
+    file.set_tag('TITLE', 'Keep this')
+    answers = iter([QMessageBox.Cancel, QMessageBox.Save, QMessageBox.Discard])
+
+    def answer(parent, title, prompt, buttons, defaultButton):
+        assert buttons == QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel
+        assert defaultButton == QMessageBox.Save
+        return next(answers)
+
+    monkeypatch.setattr(QMessageBox, 'warning', answer)
+    monkeypatch.setattr(win, 'save_files', lambda files: 0)
+    assert not win.close()
+    assert not win.close()
+    assert file.changes
+    assert win.close()
+
+
+def test_cancel_close_keeps_entire_selection(win, monkeypatch):
+    select(win, 0, 1)
+    win.model.mediafiles[1].set_tag('TITLE', 'Pending')
+    monkeypatch.setattr(QMessageBox, 'warning', lambda *a, **kw: QMessageBox.Cancel)
+    win.close_file()
+    assert len(win.model.mediafiles) == 4
+    assert selected_rows(win) == [0, 1]
+
+
+def test_save_skips_clean_files(win, mkvpropedit, message_boxes):
+    select(win, 0, 1, 2)
+    assert win.save_file() == 0
+    win.model.mediafiles[1].changes = True
+    assert win.save_file() == 1
+    assert mkvpropedit.saved == [NAMES[1]]
+
+
+def test_revert_selection_and_edit_back_to_original(win, monkeypatch):
+    first, second = win.model.mediafiles[:2]
+    first.set_tag('TITLE', 'Edited')
+    first.set_tag('TITLE', 'Alien')
+    assert not first.changes
+    first.set_genres(['Comedy'])
+    second.set_genres(['Drama'])
+    monkeypatch.setattr(QMessageBox, 'question', lambda *args: QMessageBox.Yes)
+    win.actionRevert.trigger()
+    assert first.metadata['tags']['genres'] == [] and not first.changes
+    assert second.changes
+    assert win.media_file_genre_tag.text() == ''
+
+
+def test_failed_episode_lookup_is_atomic(win, monkeypatch):
+    file = win.model.mediafiles[0]
+    file.metadata['tags'].update(show='Original', season=1, episode=2)
+    file.snapshot()
+
+    def fail(*args, **kwargs):
+        raise RuntimeError('offline')
+
+    monkeypatch.setattr(tagmkv.Episode, 'details', fail)
+    with pytest.raises(RuntimeError, match='offline'):
+        win.media_file_fill_show_tags(file, dict(name='New', overview='Summary', id=5, genres=[]))
+    assert file.metadata['tags'] == file.saved_tags and not file.changes
+
+
+def test_external_change_blocks_write(win, media_file, tmp_path, monkeypatch):
+    path = tmp_path / 'movie.mkv'
+    path.write_bytes(b'original')
+    file = media_file(path.name, str(tmp_path))
+    file.set_tag('TITLE', 'New')
+    path.write_bytes(b'external edit')
+    monkeypatch.setattr(win, 'run_mkvpropedit', lambda *args: pytest.fail('unexpected write'))
+    ok, message = win.write_tags_quietly(file)
+    assert not ok and 'changed on disk' in message and file.changes
+
+
+def test_failed_verification_keeps_edits(win, mkvpropedit):
+    file = win.model.mediafiles[0]
+    file.set_tag('TITLE', 'Never actually written')
+    ok, message = win.write_tags_quietly(file)
+    assert not ok and 'differ' in message and file.changes
+    file.revert()
+    assert file.metadata['tags']['title'] == 'Alien'
+
+
+def test_warning_verified_and_snapshot_updated(win, monkeypatch, mkvextract, caplog):
+    import subprocess
+
+    file = win.model.mediafiles[0]
+    file.set_tag('DESCRIPTION', 'New description')
+
+    def run(cmd, **kwargs):
+        if cmd[0] == 'mkvextract':
+            return mkvextract(cmd, **kwargs)
+        assert '--edit' not in cmd
+        with open(cmd[cmd.index('--tags') + 1].removeprefix('global:'), 'rb') as stream:
+            mkvextract.xml = stream.read()
+        return subprocess.CompletedProcess(cmd, 1, 'warning from tool', '')
+
+    monkeypatch.setattr(tagmkv.subprocess, 'run', run)
+    assert win.write_tags_quietly(file)[0]
+    assert 'warning from tool' in caplog.text and not file.changes
+    file.set_tag('DESCRIPTION', 'Changed again')
+    file.revert()
+    assert file.metadata['tags']['description'] == 'New description'
+
+
+def test_temporary_file_error_does_not_stop_batch(win, mkvpropedit, message_boxes, monkeypatch):
+    original = tagmkv.tempfile.mkstemp
+
+    def fail_once(*args, **kwargs):
+        monkeypatch.setattr(tagmkv.tempfile, 'mkstemp', original)
+        raise OSError('disk full')
+
+    monkeypatch.setattr(tagmkv.tempfile, 'mkstemp', fail_once)
+    for file in win.model.mediafiles[:2]:
+        file.changes = True
+    assert win.save_all_files() == 1
+    assert 'disk full' in message_boxes[0][1]
+    assert mkvpropedit.saved == [NAMES[1]]
