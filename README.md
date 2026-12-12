@@ -78,6 +78,25 @@ Previous and Next beside Lookup (Alt+Left and Alt+Right, also in the View menu) 
 selected files, or through the whole list when one file or none is selected. Edits are kept in each file as you
 make them, so moving to another file loses nothing; they are written when the file is saved.
 
+## Search, credits and metadata exchange
+
+Use **View > Search Library** (Ctrl+F) to combine a title, filename or show search with genre,
+release year, media type and metadata findings. The year falls back to the filename when a release
+date is missing. Choose **Select listed files** to use those results for another action.
+
+Choose **Edit > Edit Cast** or **Edit > Edit Crew**, or double-click a credit. Add, remove, reorder
+and edit rows before choosing **Apply**. A cast row needs an actor. A crew row needs a name and job.
+Known jobs become Matroska tags and unofficial jobs use an underscore prefix. Each applied list
+is one undo step on the current file.
+
+**File > Export Metadata** exports the current file including pending edits. Choose Matroska global
+tag XML, a JSON object, or a CSV header and one data row. JSON and CSV contain editable fields.
+CSV stores genres, credits and custom tags as JSON values, and prefixes formula-like text with
+an apostrophe. **File > Import Metadata** shows a field comparison before applying any edits.
+Import matches the current file type. Switch to TV Show before importing episode data.
+Custom tags merge by name, while selected credit and genre lists replace their corresponding lists.
+XML import reads supported fields only. These formats exclude artwork and are not backups.
+
 ## Working with a library
 **View > Metadata Checks** lists all open files and includes pending edits. It flags missing fields,
 invalid release dates, duplicate episodes, unreadable tags and movie/TV identifier mismatches.
@@ -101,6 +120,20 @@ Other attachments are left alone. Apply stages the image in memory. Save writes 
 Filename parsing recognizes episodes such as `Show.S2E103.Pilot`, `Show.2x103.Pilot` and
 `Show - Season 2 Episode 103 - Pilot`. Common release suffixes such as `2160p.WEB-DL.x265`
 are removed from inferred titles. Embedded metadata still takes precedence.
+
+## TMDB artwork and season matching
+
+In **Edit > Artwork**, choose **TMDB posters**, search by movie or show name, select a title,
+and pick a poster by language and dimensions. Preview the downloaded image, then choose **Use poster**
+or try another. Apply and save just as for a local image. The API host is `api.themoviedb.org`.
+The image host is `image.tmdb.org` and receives no API key.
+
+Select files for one show and season, then choose **Edit > Match Selected Season**. Choose a TMDB
+show once. The review lists matches by episode number, including season zero specials. Inspect each
+row and uncheck unwanted episodes. Duplicate numbers, unavailable matches and unreadable files are
+skipped. Pending edits and blank TMDB fields are protected. This updates the show name and summary,
+episode title, description, air date and show ID. Use the individual lookup for episode credits.
+**Apply selected** stages the edits. Use **Save** to write them.
 
 ## Reviewing TMDB results
 After you choose a match, compare the current and proposed values side by side. Select a cell to read
@@ -161,3 +194,21 @@ MKVToolNix on a temporary MKV and skips if either is unavailable. CI installs bo
 
     pip install -r requirements-dev.txt
     pytest
+
+## Desktop installers
+
+The **Build desktop packages** workflow runs manually in GitHub Actions. Provide a numeric version
+such as `1.2.3`. It builds an unsigned Debian package, Windows setup executable and macOS disk image
+on native runners, then uploads workflow artifacts. It does not publish a release. Download only
+builds you trust. The Linux package depends on MKVToolNix. On Windows and macOS install MKVToolNix
+separately and configure tool paths in Preferences if necessary.
+
+For a local build, use Python 3.12 on the target OS. Install dpkg on Debian, Inno Setup 6 on Windows,
+or use the system hdiutil on macOS. Run from the root of the checkout.
+
+    python -m pip install -r requirements.txt pyinstaller==6.22.3
+    python packaging/build.py
+
+Set `TAGMKV_VERSION` to override the local default `0.0.0`. Output goes in `dist/`.
+The build runs `tagmkv --check-install` with Qt offscreen to verify the UI resources and DTD.
+Genre lists are now cached in the user's tagmkv settings. Old pickle files are ignored.

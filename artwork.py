@@ -114,6 +114,7 @@ class ArtworkDialog(W.QDialog):
         self.caption = W.QLabel()
         layout.addWidget(self.caption)
         buttons = W.QDialogButtonBox(W.QDialogButtonBox.Cancel)
+        self.tmdb_button = buttons.addButton('TMDB posters…', W.QDialogButtonBox.ActionRole)
         buttons.addButton('Choose image…', W.QDialogButtonBox.ActionRole).clicked.connect(self.choose)
         self.remove = buttons.addButton('Remove', W.QDialogButtonBox.ActionRole)
         self.remove.clicked.connect(lambda: self.show_cover(None))

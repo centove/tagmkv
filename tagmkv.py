@@ -7,7 +7,8 @@ from __future__ import print_function, unicode_literals
 import sys, os
 import io
 import json
-import pickle
+import csv
+from pathlib import Path
 import re
 import datetime
 import subprocess
@@ -32,12 +33,14 @@ from PyQt5.QtCore import ( Qt, QDate, QUrl, QModelIndex, QItemSelectionModel, QO
 from tmdbv3api import *
 from tmdbv3api.exceptions import TMDbException
 
-from editing_dialogs import ImportReview, SaveBatch, SaveProgress
+import exchange
+import tmdb_tools
+from editing_dialogs import Credits, ImportReview, SaveBatch, SaveProgress
 from metadata_backup import Backups, segment_info
 from artwork import ArtworkDialog, Cover, attachment_args, read_cover
 from library_tools import BulkEdit, CustomTags, MetadataChecks, CUSTOM_NAME
 
-# Where tagmkv.py lives, so the UI files and genre caches are found wherever it is run or imported from.
+# Where tagmkv.py lives, so UI files are found wherever it is run or imported from.
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 qt_creator_file = os.path.join(APP_DIR, "ui", "main_window.ui")
 Ui_MainWindow, QtBaseClass = uic.loadUiType(qt_creator_file)
@@ -515,6 +518,7 @@ class MediaFile():
         file, year = self.parse_year(file)
         file, size = self.parse_size(file)
         if year:
+            metadata['filename_year'] = year
             tags['year'] = QDate.fromString(str(year), 'yyyy').toString(Qt.ISODate)
         else:
             tags['year'] = str(QDate.currentDate().toString(Qt.ISODate))
@@ -1601,6 +1605,14 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.setup_media_types()
         self.setup_cast_model()
         self.setup_crew_model()
+        for group, view, add, remove in (
+                ('cast', self.media_file_cast_view, self.media_file_add_cast_member, self.media_file_remove_cast_member),
+                ('crew', self.media_file_crew_view, self.media_file_add_crew_member, self.media_file_delete_crew_member)):
+            view.setSortingEnabled(False)
+            view.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+            view.doubleClicked.connect(lambda index, key=group: self.edit_credits(key))
+            add.clicked.connect(lambda checked, key=group: self.edit_credits(key, 'add'))
+            remove.clicked.connect(lambda checked, key=group: self.edit_credits(key, 'remove'))
         self.threadpool = QThreadPool()
         # Loads get a pool of their own, so one never waits behind a TMDB task (which can sit on a slow network)
         # for a free thread, and run one at a time.
@@ -1731,6 +1743,12 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         The menus added on top of the .ui file's File menu. Preferences goes in an Edit menu, last, with Ctrl+, as its
         shortcut, as the freedesktop and GNOME conventions have it.
         """
+        self.actionImport = QtWidgets.QAction('Import Metadata…', self)
+        self.actionExport = QtWidgets.QAction('Export Metadata…', self)
+        self.actionImport.triggered.connect(self.import_metadata)
+        self.actionExport.triggered.connect(self.export_metadata)
+        self.menuFile.insertAction(self.actionCloseFile, self.actionImport)
+        self.menuFile.insertAction(self.actionCloseFile, self.actionExport)
         self.actionRevert = QtWidgets.QAction("Revert Changes…", self)
         self.menuFile.insertAction(self.actionCloseFile, self.actionRevert)
         self.actionRevert.triggered.connect(self.revert_files)
@@ -1755,6 +1773,10 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.actionBulk.setShortcut('Ctrl+Shift+E')
         self.actionCustom = self.menuEdit.addAction('Custom Tags…', self.edit_custom)
         self.actionArtwork = self.menuEdit.addAction('Artwork…', self.edit_artwork)
+        self.menuEdit.addSeparator()
+        self.actionCast = self.menuEdit.addAction('Edit Cast…', lambda: self.edit_credits('cast'))
+        self.actionCrew = self.menuEdit.addAction('Edit Crew…', lambda: self.edit_credits('crew'))
+        self.actionSeason = self.menuEdit.addAction('Match Selected Season…', self.match_season)
         self.menuEdit.addSeparator()
         self.actionPreferences = QtWidgets.QAction('&Preferences...', self)
         self.actionPreferences.setMenuRole(QtWidgets.QAction.PreferencesRole)
@@ -1852,6 +1874,8 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.actionShowLog.setText('&Log')
         self.actionShowLog.setShortcut('F12')
         self.menuView.addAction(self.actionShowLog)
+        self.actionSearch = self.menuView.addAction('Search Library…', self.metadata_checks)
+        self.actionSearch.setShortcut('Ctrl+F')
         self.actionChecks = self.menuView.addAction('Metadata Checks…', self.metadata_checks)
         # Open short the first time, a saved layout (see restore_window_state) keeps whatever height it was left at.
         self.log_dock_sized = False
@@ -2107,14 +2131,17 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
     def load_genres(self, genre):
         try:
-            with open(f"{APP_DIR}/{genre}.pkl", 'rb') as f:
-                return pickle.load(f)
-        except:
-                return None
+            genres = json.loads(app_settings().value('cache/' + genre, 'null', type=str))
+            if isinstance(genres, list) and all(isinstance(item, dict) and isinstance(item.get('name'), str)
+                                                for item in genres):
+                return genres
+        except (ValueError, TypeError):
+            log.warning('Ignoring invalid genre cache for %s', genre)
+        return None
 
     def save_genres(self, genre, genres):
-        with open(f"{APP_DIR}/{genre}.pkl", 'wb') as f:
-            pickle.dump(genres, f)
+        values = [{'name': item['name']} for item in genres]
+        app_settings().setValue('cache/' + genre, json.dumps(values))
 
     def setup_media_types(self):
         media_types = MediaFile.get_media_types()
@@ -2577,6 +2604,88 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             self.apply_fields([file], {'custom': dialog.values})
         dialog.deleteLater()
 
+    def edit_credits(self, group, command=None):
+        file = self.current_media_file()
+        if not file:
+            self.statusbar.showMessage('Select a file to edit credits.', 5000)
+            return
+        view = self.media_file_cast_view if group == 'cast' else self.media_file_crew_view
+        row = view.currentIndex().row()
+        if command == 'remove' and row < 0:
+            self.statusbar.showMessage('Select a credit to remove.', 5000)
+            return
+        dialog = Credits(self, file, group, crew_tag_name)
+        if row >= 0:
+            dialog.table.setCurrentCell(row, 0)
+        if command == 'add':
+            dialog.add({})
+        elif command == 'remove':
+            dialog.remove()
+        if dialog.exec_() == QDialog.Accepted:
+            self.apply_fields([file], {group: dialog.values})
+        dialog.deleteLater()
+
+    def export_metadata(self):
+        file = self.current_media_file()
+        if not file:
+            self.statusbar.showMessage('Select a file to export.', 5000)
+            return
+        path, fmt = QFileDialog.getSaveFileName(self, 'Export metadata', Path(file.file).stem, exchange.FILTERS)
+        if not path:
+            return
+        if Path(path).suffix.lower() not in ('.xml', '.json', '.csv'):
+            path += fmt.split('*')[-1].rstrip(')')
+            if os.path.exists(path) and QMessageBox.question(
+                    self, 'Replace export', f'Replace {path}?', QMessageBox.Yes | QMessageBox.Cancel,
+                    QMessageBox.Cancel) != QMessageBox.Yes:
+                return
+        try:
+            exchange.write_export(file, path)
+            self.statusbar.showMessage(f'Exported metadata to {path}', 5000)
+        except (OSError, ValueError, csv.Error, ET.LxmlError) as error:
+            QMessageBox.warning(self, 'Export failed', str(error))
+
+    def import_metadata(self):
+        file = self.current_media_file()
+        if not file:
+            self.statusbar.showMessage('Select a file to import into.', 5000)
+            return
+        path, _ = QFileDialog.getOpenFileName(self, 'Import metadata', '', exchange.FILTERS)
+        if not path:
+            return
+        try:
+            data = exchange.load_data(file, path, parse_tag_xml)
+            proposed = exchange.proposed_tags(file, data, CREW_TAGS)
+        except (OSError, ValueError, csv.Error, ET.LxmlError, RecursionError) as error:
+            QMessageBox.warning(self, 'Import failed', str(error))
+            return
+        review = ImportReview(self, file, proposed, False, source='imported')
+        if not review.rows:
+            self.statusbar.showMessage('Metadata already matches.', 5000)
+        elif review.exec_() == QDialog.Accepted:
+            self.apply_fields([file], review.selected_tags())
+        review.deleteLater()
+
+    def match_season(self):
+        if self.is_looking_up():
+            return
+        try:
+            matches = tmdb_tools.match_season(self, self.selected_media_files(), load_api_key())
+        except (ValueError, TypeError, KeyError) as error:
+            QMessageBox.warning(self, 'Season lookup failed', str(error))
+            return
+        for file, changes in matches:
+            self.apply_fields([file], changes)
+        self.statusbar.showMessage(f'Updated {len(matches)} episodes. Save to write the changes.', 5000)
+
+    def choose_poster(self, dialog, file):
+        try:
+            cover = tmdb_tools.choose_poster(dialog, file, load_api_key())
+            if cover:
+                dialog.show_cover(cover)
+        except (ValueError, TypeError, KeyError) as error:
+            QMessageBox.warning(dialog, 'Poster search failed', str(error))
+
     def edit_artwork(self):
         file = self.current_media_file()
         if file is None:
@@ -2588,6 +2697,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             QMessageBox.warning(self, 'Cannot load artwork', str(err))
             return
         dialog = ArtworkDialog(self, file)
+        dialog.tmdb_button.clicked.connect(lambda: self.choose_poster(dialog, file))
         if dialog.exec_() == QDialog.Accepted:
             self.apply_fields([file], {'cover': dialog.cover})
         dialog.deleteLater()
@@ -3034,10 +3144,18 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Tag Media files with metadata from the Internet.')
     parser.add_argument('--log', type=str.upper, dest='loglevel', choices=LOG_LEVELS, default=None,
                         help='log level for this run, overriding logging/level in the settings')
+    parser.add_argument('--check-install', action='store_true', help='check Qt and bundled resources, then exit')
     parser.add_argument('files', nargs=argparse.REMAINDER)
     args = parser.parse_args()
     setup_console_logging(args.loglevel or get_setting('logging/level'))
     app = QApplication(sys.argv)
+    if args.check_install:
+        window = QtWidgets.QMainWindow()
+        Ui_MainWindow().setupUi(window)
+        for ui in ('tmdb_lookup_results.ui', 'tv_lookup_results.ui'):
+            uic.loadUiType(os.path.join(APP_DIR, 'ui', ui))
+        validate_tag_xml(ET.fromstring(b'<Tags><Tag><Targets/><Simple><Name>TITLE</Name><String>Test</String></Simple></Tag></Tags>'))
+        sys.exit(0)
     win = MainWindow(log_level=args.loglevel)
     win.show()
     if args.files:

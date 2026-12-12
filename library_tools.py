@@ -183,12 +183,30 @@ def checks(files):
 class MetadataChecks(W.QDialog):
     def __init__(self, parent, files):
         super().__init__(parent)
-        self.setWindowTitle('Metadata checks')
+        self.setWindowTitle('Search library and check metadata')
         self.resize(850, 450)
         layout = W.QVBoxLayout(self)
         issues = list(checks(files))
         count = sum(bool(row) for row in issues)
         layout.addWidget(W.QLabel(f'{count} of {len(files)} files need review. Checks include pending edits.'))
+        filters = W.QHBoxLayout()
+        self.query = W.QLineEdit()
+        self.query.setPlaceholderText('Title, show or filename')
+        self.genre = W.QComboBox()
+        self.genre.addItem('All genres')
+        self.genre.addItems(sorted({name for file in files for name in file.metadata['tags']['genres']}))
+        self.year = W.QLineEdit()
+        self.year.setPlaceholderText('Year')
+        self.year.setMaxLength(4)
+        self.year.setMaximumWidth(80)
+        self.kind = W.QComboBox()
+        self.kind.addItem('All types')
+        if files:
+            for value, name in files[0].media_types.items():
+                self.kind.addItem(name, str(value))
+        for widget in (self.query, self.genre, self.year, self.kind):
+            filters.addWidget(widget)
+        layout.addLayout(filters)
         totals = Counter(problem for row in issues for problem in row)
         self.filter = W.QComboBox()
         self.filter.addItem('All files')
@@ -217,15 +235,30 @@ class MetadataChecks(W.QDialog):
         self.select_listed.setEnabled(bool(files))
         self.selected_rows = []
 
-        def filter_rows(index):
+        def filter_rows(*args):
+            index = self.filter.currentIndex()
+            term = self.query.text().strip().casefold()
+            year = self.year.text().strip()
+            kind = self.kind.currentData()
             table.setCurrentCell(-1, -1)
             criterion = self.filter.currentData()
             for row, problems in enumerate(issues):
                 hidden = (index == 1 and not problems) or (index > 1 and criterion not in problems)
+                file = files[row]
+                tags = file.metadata['tags']
+                title = ' '.join((file.metadata['file_name'], tags.get('title', ''), tags.get('show', '')))
+                release = tags.get('date_released') or file.metadata.get('filename_year') or ''
+                hidden = (hidden or term not in title.casefold()
+                          or (bool(year) and not str(release).startswith(year))
+                          or (kind is not None and str(tags['media_type']) != kind)
+                          or (self.genre.currentIndex() > 0 and self.genre.currentText() not in tags['genres']))
                 table.setRowHidden(row, hidden)
             self.select_listed.setEnabled(any(not table.isRowHidden(i) for i in range(len(files))))
 
-        self.filter.currentIndexChanged.connect(filter_rows)
+        for dropdown in (self.filter, self.kind, self.genre):
+            dropdown.currentIndexChanged.connect(filter_rows)
+        for text in (self.query, self.year):
+            text.textChanged.connect(filter_rows)
         buttons.addButton('Go to file', W.QDialogButtonBox.AcceptRole)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
