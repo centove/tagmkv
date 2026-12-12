@@ -70,12 +70,25 @@ running jump ahead of it.
     ./tagmkv.py "/media/Movies/P/The Poseidon Adventure (2005)" Other.Movie.2001.mkv
 
 Several files can be worked on at once. Ctrl-click or Shift-click in the file list to select them: File > Save
-(Ctrl+S) then saves every selected file, and Lookup looks each one up on TMDB in turn, showing the file it is on and
+(Ctrl+S) then saves only selected files with unsaved edits, and Lookup looks each one up on TMDB in turn, showing the file it is on and
 asking you to pick a match when there is more than one. Skip in that dialog leaves a file as it is, Cancel (or the
 Stop button beside Lookup) stops after the current file. File > Save All saves every file with unsaved changes.
 Previous and Next beside Lookup (Alt+Left and Alt+Right, also in the View menu) walk back and forth through the
 selected files, or through the whole list when one file or none is selected. Edits are kept in each file as you
 make them, so moving to another file loses nothing; they are written when the file is saved.
+
+## Protecting edits
+File > Revert Changes restores the selected files to their last verified save or their state when opened.
+Closing files or quitting with unsaved changes offers Save, Discard and Cancel. If a save fails, the files
+stay open. TMDB lookups update a file only after all details for it have been retrieved.
+
+Ordinary edits preserve untouched global tags and their targets. A media type change rebuilds the layout.
+Only a title edit changes the segment title. If a file has changed on disk since opening or saving,
+tagmkv stops before writing. Copy any pending edits you need before reopening the file.
+
+After writing, tagmkv extracts the global tags again and checks them against the requested XML.
+MKVToolNix warnings are logged. Failed verification leaves edits pending because the file may already
+have been modified. Inspect the file before continuing. Revert Changes only affects in-memory edits.
 
 ## XML validation
 Keep `matroskatags.dtd` alongside `tagmkv.py`. Before saving, tagmkv validates the generated global tags

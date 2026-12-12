@@ -566,3 +566,35 @@ def test_character_translation_survives_edit(media_file, mkvextract):
     actor['character'] = 'The King'
     root = parse(media.GenerateXML())
     assert simple(root.xpath('Tag/Simple[Name="ACTOR"]')[0], 'CHARACTER') == ['The King', 'Roi']
+
+
+@pytest.mark.parametrize('target', ['MOVIE', 'EPISODE'])
+def test_description_edit_preserves_separate_targets(media_file, mkvextract, target):
+    mkvextract.xml = f'''<Tags>
+      <Tag><Targets><TargetType>{target}</TargetType></Targets>
+        <Simple><Name>PART_NUMBER</Name><String>3</String></Simple></Tag>
+      <Tag><Targets><TargetType>{target}</TargetType></Targets>
+        <Simple><Name>TMDB</Name><String>id/5</String></Simple>
+        <Simple><Name>GENRE</Name><String>Drama</String></Simple></Tag></Tags>'''
+    file = media_file('Filename.mkv')
+    file.set_tag('DESCRIPTION', 'New')
+    root = parse(file.GenerateXML(for_save=True))
+    first, second = root.findall('Tag')
+    assert simple(first, 'PART_NUMBER') == ['3']
+    assert simple(first, 'DESCRIPTION') == ['New']
+    assert simple(second, 'TMDB') == ['id/5']
+    assert simple(second, 'GENRE') == ['Drama']
+    assert not root.xpath('Tag/Simple[Name="TITLE"]')
+
+
+def test_updated_show_id_does_not_replace_episode_id(media_file, mkvextract):
+    mkvextract.xml = '''<Tags>
+      <Tag><Targets><TargetType>EPISODE</TargetType></Targets>
+        <Simple><Name>TMDB</Name><String>episode/1</String></Simple></Tag>
+      <Tag><Targets><TargetTypeValue>70</TargetTypeValue></Targets>
+        <Simple><Name>TMDB</Name><String>tv/2</String></Simple></Tag></Tags>'''
+    file = media_file('Episode.mkv')
+    file.set_tag('TMDB', 'tv/3')
+    episode, show = parse(file.GenerateXML(for_save=True)).findall('Tag')
+    assert simple(episode, 'TMDB') == ['episode/1']
+    assert simple(show, 'TMDB') == ['tv/3']

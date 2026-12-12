@@ -90,6 +90,8 @@ def window(app, tmdb):
         return win
     yield make
     for win in windows:
+        for file in win.model.mediafiles:
+            file.changes = False  # Do not prompt during fixture cleanup.
         win.close()
 
 
@@ -185,14 +187,22 @@ def test_mkvextract_path_is_used(mkvextract, monkeypatch):
 def test_mkvpropedit_path_is_used(window, mkvextract, monkeypatch):
     win = window()
     calls = []
-    monkeypatch.setattr(tagmkv.subprocess, 'run',
-                        lambda cmd, **kwargs: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0, '', ''))
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[0] == '/opt/mkvtoolnix/mkvpropedit':
+            with open(cmd[cmd.index('--tags') + 1].removeprefix('global:'), 'rb') as stream:
+                mkvextract.xml = stream.read()
+            return subprocess.CompletedProcess(cmd, 0, '', '')
+        return mkvextract(cmd, **kwargs)
+
+    monkeypatch.setattr(tagmkv.subprocess, 'run', run)
     tagmkv.set_setting('tools/mkvpropedit', '/opt/mkvtoolnix/mkvpropedit')
     mediafile = tagmkv.MediaFile('/media/videos/Blade Runner (1982).mkv')
+    mediafile.set_tag('TITLE', 'Blade Runner Final Cut')
     assert win.write_tags(mediafile)
-    assert calls[-1][0] == '/opt/mkvtoolnix/mkvpropedit'
-    # The tags and the title go in one run.
-    assert '--tags' in calls[-1] and '--edit' in calls[-1]
+    assert calls[-2][0] == '/opt/mkvtoolnix/mkvpropedit'
+    assert '--tags' in calls[-2] and '--edit' in calls[-2]
+    assert calls[-1][0] == 'mkvextract'
 
 
 # Things the window remembers.
