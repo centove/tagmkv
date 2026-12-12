@@ -34,6 +34,8 @@ from tmdbv3api.exceptions import TMDbException
 
 from editing_dialogs import ImportReview, SaveBatch, SaveProgress
 from metadata_backup import Backups, segment_info
+from artwork import ArtworkDialog, Cover, attachment_args, read_cover
+from library_tools import BulkEdit, CustomTags, MetadataChecks, CUSTOM_NAME
 
 # Where tagmkv.py lives, so the UI files and genre caches are found wherever it is run or imported from.
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -357,10 +359,11 @@ def tag_values(root):
 # The MediaFile class, represents a media file.
 #
 class MediaFile():
-    ## Patherns to parse some info from the filename
-    tvshow_regex = r'(?P<show>^\w.+)(?P<season>[sS]\d{2,3})(?P<episode>[eE]\d{2,3})(?P<episode_title>.*)$'
-    yearRx = r'([\(\[ \.\-])([1-2][0-9]{3})([\.\-\)\]_,+]|$)'
-    sizeRx = r'([\s._-]+?)([0-9]{3,4}[i|p])'
+    tvshow_regex = re.compile(
+        r'^(?P<show>.+?)(?:[ ._-]+|(?=s\d{2,3}e))(?:s(?:eason)?[ ._-]*(?P<season>\d{1,3})[ ._-]*e(?:pisode)?[ ._-]*'
+        r'|(?P<alt_season>\d{1,2})x)(?P<episode>\d{1,3})(?=$|[ ._-]|e\d)(?P<episode_title>.*)$', re.I)
+    yearRx = r'([\(\[ _\.\-])([1-2][0-9]{3})([\.\-\)\]_,+]|$)'
+    sizeRx = r'(?i)([\s._-]+\[?)([0-9]{3,4}[ip])\]?(?=$|[ ._-])'
     sizes = ['480p', '720p', '1080p', '480i', '720i', '1080i']
     '''
     Media Type  Stik
@@ -396,9 +399,22 @@ class MediaFile():
         except OSError as err:
             self.read_error = str(err)
             log.warning("Could not read tags from %s: %s", self.file, err)
+        self.metadata['tags']['custom'], self.protected_names = self.custom_fields()
         self.undo_stack = deque(maxlen=100)
         self.redo_stack = deque(maxlen=100)
         self.snapshot()
+
+    def disk_cover(self):
+        return read_cover(self.file, tool_path('mkvmerge'), tool_path('mkvextract'))
+
+    def load_cover(self):
+        # Lazy loading keeps library scans cheap. Older history entries represent the same disk image.
+        if 'cover' not in self.saved_tags:
+            if file_version(self.file) != self.version:
+                raise ValueError('The file changed on disk. Reopen it before editing artwork.')
+            original = self.disk_cover()
+            for state in [self.saved_tags, self.metadata['tags'], *self.undo_stack, *self.redo_stack]:
+                state['cover'] = original
 
     def snapshot(self):
         self.saved_tags = copy.deepcopy(self.metadata['tags'])
@@ -449,7 +465,7 @@ class MediaFile():
     def set_tag(self, name, value):
         tags = self.metadata['tags']
         key = name.lower()
-        if value is None:
+        if value is None and key != 'cover':
             value = ''
         if key in tags and str(tags[key]) == str(value):
             return False
@@ -479,8 +495,12 @@ class MediaFile():
         size = None
         sizeMatch = re.search(self.sizeRx, file_name)
         if sizeMatch:
-            size = sizeMatch.group(2)
-            file_name = file_name.replace(sizeMatch.group(1) + sizeMatch.group(2), '')
+            size = sizeMatch.group(2).lower()
+            tail = file_name[sizeMatch.end():]
+            # Only discard release details following the resolution, never words in the title.
+            if re.match(r'(?i)^[ ._-]+(?:WEB[- .]?DL|WEBRip|Blu[- .]?Ray|HDR(?:10\+?)?|x26[45]|HEVC|AV1)(?=$|[ ._-])', tail):
+                tail = ''
+            file_name = file_name[:sizeMatch.start()] + tail
         return file_name, size
 
     # We parse the filename and try and set the metadata to some sane defaults before we attempt to extract the actual
@@ -501,10 +521,10 @@ class MediaFile():
         if size:
             tags['size'] = size
         tvshow = re.search(self.tvshow_regex, file)
-        if tvshow and tvshow.group('season') and tvshow.group('episode'):
+        if tvshow:
             show = re.sub(r"[\._-]", " ", tvshow.group('show'))
-            episode = re.sub(r"[Ee]", '', tvshow.group('episode'))
-            season = re.sub(r"[Ss]", '', tvshow.group('season'))
+            episode = tvshow.group('episode')
+            season = tvshow.group('season') or tvshow.group('alt_season')
             tags['show'] = " ".join(show.split())
             tags['title'] = re.sub(r"[\._-]", " ", tvshow.group('episode_title'))
             tags['title'] = " ".join(tags['title'].split())
@@ -569,8 +589,8 @@ class MediaFile():
     # Read the tags extracted from the file into metadata['tags']. Understands the show (70), season (60) and
     # movie/episode (50) levels, as well as the flat layout older versions of tagmkv wrote.
     #
-    # Level 70 is only read as the show when the file is laid out as a TV episode (it has a season tag or an EPISODE
-    # target): for a movie the spec uses level 70 for the collection the movie belongs to.
+    # A level 70 collection can represent either a TV show or a group of movies.
+    # Read it as a show only when there is an explicit TV marker.
     #
     # Where a tag is given in several languages, the default English or undetermined one is read. Every SimpleTag that
     # is not read (other languages, tags tagmkv does not edit, levels it does not use) is kept in self.extra_tags so
@@ -652,11 +672,16 @@ class MediaFile():
 
     @classmethod
     def is_tv_layout(cls, root):
-        """True if the tags describe a TV episode: a season tag, or an EPISODE at level 50."""
+        """Recognize a season, episode or explicit TV show content type."""
         for tag in root.findall('Tag'):
             level = cls.tag_level(tag)
             target_type = (tag.findtext('Targets/TargetType') or '').strip().upper()
             if level == TARGET_SEASON or (level == TARGET_ITEM and target_type == 'EPISODE'):
+                return True
+            if level == TARGET_COLLECTION and any(
+                    cls.simple_name(node) == 'CONTENT_TYPE' and
+                    (node.findtext('String') or '').strip().casefold() == 'tv show'
+                    for node in tag.findall('Simple')):
                 return True
         return False
 
@@ -855,6 +880,51 @@ class MediaFile():
             return 'crew'
         return name.lower()
 
+    def custom_fields(self):
+        extra_names = {'IMDB', 'TVDB', 'TOTAL_PARTS', 'SYNOPSIS'}
+        reserved = set(CREW_TAGS) | set(LEGACY_CREW_TAGS) | (set(NON_CREW_ITEM_TAGS) - extra_names)
+        nodes = [node for tag in self.source_xml.findall('Tag') if self.tag_level(tag) == TARGET_ITEM
+                 for node in tag.findall('Simple')]
+        counts = Counter(map(self.simple_name, nodes))
+        values = {}
+        for node in nodes:
+            name = self.simple_name(node)
+            if (name not in reserved and CUSTOM_NAME.fullmatch(name) and counts[name] == 1
+                    and node.findtext('String', '').strip() and node.find('Simple') is None
+                    and node.find('Binary') is None and is_preferred_language(node)
+                    and all(node.findtext(key, 'und') == 'und'
+                            for key in ('TagLanguage', 'TagLanguageIETF', 'TagLanguageBCP47'))):
+                values[name] = node.findtext('String')
+        return values, reserved | (set(counts) - values.keys())
+
+    def merge_custom(self, root):
+        before = self.saved_tags['custom']
+        after = self.metadata['tags']['custom']
+        items = [tag for tag in root.findall('Tag') if self.tag_level(tag) == TARGET_ITEM]
+        for name in sorted(before.keys() | after.keys()):
+            if before.get(name) == after.get(name):
+                continue
+            if not CUSTOM_NAME.fullmatch(name) or name in self.protected_names:
+                raise ValueError(f'Invalid or reserved tag: {name}')
+            if name in after and (not after[name].strip() or xml_safe(after[name]) != after[name]):
+                raise ValueError(f'Invalid text for {name}')
+            if name in before:
+                nodes = [node for tag in items for node in tag.findall('Simple') if self.simple_name(node) == name]
+                if len(nodes) != 1:
+                    raise ValueError(f'Cannot safely edit {name}')
+                node = nodes[0]
+                if name in after:
+                    node.find('String').text = after[name]
+                else:
+                    node.getparent().remove(node)
+            else:
+                if not items:
+                    items.append(self.add_target_tag(root, TARGET_ITEM, 'EPISODE' if self.is_tvshow() else 'MOVIE'))
+                self.add_simple_tag(items[0], name, after[name])
+        for tag in items:
+            if tag.find('Simple') is None:
+                root.remove(tag)
+
     def merge_edits(self, generated):
         """Only replace editable nodes for changed fields. Keep separate targets and translations."""
         changed = self.changed_fields()
@@ -939,6 +1009,17 @@ class MediaFile():
             root = self.merge_edits(root)
         else:
             self.add_extra_tags(root)
+        changed = self.changed_fields()
+        if 'custom' in changed:
+            self.merge_custom(root)
+        # A filename can supply season/episode numbers that were never written to disk.
+        # Mark show-level edits explicitly without inventing an episode title or number.
+        if (for_save and self.is_tvshow() and not self.is_tv_layout(root)
+                and changed.intersection({'show', 'summary', 'genres', 'tmdb', 'season', 'episode'})):
+            for tag in root.findall('Tag'):
+                if self.tag_level(tag) == TARGET_COLLECTION:
+                    self.add_simple_tag(tag, 'CONTENT_TYPE', self.media_types[10])
+                    break
         validate_tag_xml(root)
         # Generate the xml file.
         return ET.tostring(root, xml_declaration=True, pretty_print=True, encoding='UTF-8',
@@ -1558,6 +1639,8 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             QTimer.singleShot(0, lambda: self.prompt_api_key('No TMDB API key was found.'))
 
         self.media_file_tvshow_frame.setEnabled(False)
+        self.media_file_tvshow_season.setMaximum(999)
+        self.media_file_tvshow_episode.setMaximum(999)
         self.media_file_media_types.setEnabled(False)
         ## Signal Connections
         # The metadata view shows the list's current file. With several files selected that is the one last clicked,
@@ -1668,6 +1751,11 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.actionUndo.setEnabled(False)
         self.actionRedo.setEnabled(False)
         self.menuEdit.addSeparator()
+        self.actionBulk = self.menuEdit.addAction('Edit Selected Files…', self.bulk_edit)
+        self.actionBulk.setShortcut('Ctrl+Shift+E')
+        self.actionCustom = self.menuEdit.addAction('Custom Tags…', self.edit_custom)
+        self.actionArtwork = self.menuEdit.addAction('Artwork…', self.edit_artwork)
+        self.menuEdit.addSeparator()
         self.actionPreferences = QtWidgets.QAction('&Preferences...', self)
         self.actionPreferences.setMenuRole(QtWidgets.QAction.PreferencesRole)
         self.actionPreferences.setShortcut('Ctrl+,')
@@ -1764,6 +1852,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.actionShowLog.setText('&Log')
         self.actionShowLog.setShortcut('F12')
         self.menuView.addAction(self.actionShowLog)
+        self.actionChecks = self.menuView.addAction('Metadata Checks…', self.metadata_checks)
         # Open short the first time, a saved layout (see restore_window_state) keeps whatever height it was left at.
         self.log_dock_sized = False
         self.actionShowLog.triggered.connect(self.size_log_window)
@@ -2460,6 +2549,67 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         index = self.model.index(row, 0)
         self.model.dataChanged.emit(index, index)
 
+    def apply_fields(self, files, fields):
+        for file in files:
+            if file.apply_edit({**file.metadata['tags'], **fields}):
+                self.media_file_changed(file)
+        current = self.current_media_file()
+        if current in files:
+            self.update_metadata_display(current.metadata)
+
+    def bulk_edit(self):
+        files = self.selected_media_files()
+        if not files:
+            self.statusbar.showMessage('Select files to edit.', 5000)
+            return
+        dialog = BulkEdit(self, files)
+        if dialog.exec_() == QDialog.Accepted:
+            self.apply_fields(files, dialog.values)
+        dialog.deleteLater()
+
+    def edit_custom(self):
+        file = self.current_media_file()
+        if file is None:
+            self.statusbar.showMessage('Select a file to edit.', 5000)
+            return
+        dialog = CustomTags(self, file)
+        if dialog.exec_() == QDialog.Accepted:
+            self.apply_fields([file], {'custom': dialog.values})
+        dialog.deleteLater()
+
+    def edit_artwork(self):
+        file = self.current_media_file()
+        if file is None:
+            self.statusbar.showMessage('Select a file to edit.', 5000)
+            return
+        try:
+            file.load_cover()
+        except (OSError, ValueError) as err:
+            QMessageBox.warning(self, 'Cannot load artwork', str(err))
+            return
+        dialog = ArtworkDialog(self, file)
+        if dialog.exec_() == QDialog.Accepted:
+            self.apply_fields([file], {'cover': dialog.cover})
+        dialog.deleteLater()
+
+    def metadata_checks(self):
+        files = list(self.model.mediafiles)
+        dialog = MetadataChecks(self, files)
+        if dialog.exec_() == QDialog.Accepted:
+            wanted = {files[i] for i in dialog.selected_rows}
+            selection = QtCore.QItemSelection()
+            first = None
+            for row, file in enumerate(self.model.mediafiles):
+                if file in wanted:
+                    index = self.model.index(row, 0)
+                    selection.select(index, index)
+                    if first is None:
+                        first = row
+            if first is not None:
+                self.media_file_view.selectionModel().select(selection, QItemSelectionModel.ClearAndSelect)
+                self.show_row(first, keep_selection=True)
+        dialog.deleteLater()
+
     def media_file_edit_tag(self, name, value):
         if self.updating_display:
             return
@@ -2552,7 +2702,8 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             uid, old_title = segment_info(tool_path('mkvmerge'), mediafile.file)
             title = old_title
             if restore is not None:
-                content, title = store.read(restore, mediafile.version, uid)
+                record = store.read(restore, mediafile.version, uid, full=True)
+                content, title = record['xml'], record['title']
                 root = parse_tag_xml(io.BytesIO(content.encode('utf8')))
                 if root.tag != 'Tags' or root.xpath('Tag/Targets/*[contains(local-name(), "UID")]'):
                     raise ValueError('Expected a global tag backup.')
@@ -2561,6 +2712,12 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             elif 'title' in mediafile.changed_fields():
                 title = xml_safe(str(mediafile.metadata['tags']['title'])) or None
 
+            change_cover = 'cover' in record if restore is not None else 'cover' in mediafile.changed_fields()
+            artwork_backup = None
+            if change_cover:
+                previous = mediafile.disk_cover()
+                desired = Cover.from_record(record['cover']) if restore is not None else mediafile.metadata['tags']['cover']
+                artwork_backup = {'cover': previous.record() if previous else None}
             expected = ET.fromstring(xml)
             fd, path = tempfile.mkstemp(suffix='.xml')
             try:
@@ -2570,11 +2727,14 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
                 if title != old_title:
                     args.extend(['--edit', 'info'])
                     args.extend(['--delete', 'title'] if title is None else ['--set', f'title={title}'])
-                store.create(mediafile.version, uid, old_title,
-                             ET.tostring(mediafile.source_xml, encoding='unicode'))
-                if file_version(mediafile.file) != mediafile.version:
-                    return False, 'File changed on disk. Reopen it before saving.'
-                ok, output = self.run_mkvpropedit(mediafile, args)
+                with tempfile.TemporaryDirectory() as folder:
+                    if change_cover:
+                        args.extend(attachment_args(folder, previous, desired))
+                    store.create(mediafile.version, uid, old_title,
+                                 ET.tostring(mediafile.source_xml, encoding='unicode'), artwork_backup)
+                    if file_version(mediafile.file) != mediafile.version:
+                        return False, 'File changed on disk. Reopen it before saving.'
+                    ok, output = self.run_mkvpropedit(mediafile, args)
                 if not ok:
                     return False, output
             finally:
@@ -2588,6 +2748,8 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
                 return False, "Saved tags differ from the requested tags. Check the file before continuing."
             if segment_info(tool_path('mkvmerge'), mediafile.file) != (uid, title):
                 return False, 'Could not verify the segment identity or title. Check the file before continuing.'
+            if change_cover and actual.disk_cover() != desired:
+                return False, 'Could not verify the saved artwork. Check the file before continuing.'
             if actual.version != file_version(mediafile.file):
                 return False, "File changed during verification. Reopen it before saving."
         except (OSError, ValueError, ET.LxmlError) as err:
@@ -2602,6 +2764,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         mediafile.source_fields = actual.source_fields
         mediafile.tag_templates = actual.tag_templates
         mediafile.extra_tags = actual.extra_tags
+        mediafile.protected_names = actual.protected_names
         mediafile.snapshot()
         return True, output
 
@@ -2649,7 +2812,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         if not accepted:
             return
         if QMessageBox.question(self, 'Restore backup',
-                                f"Replace the global tags and segment title in {file.file} with the backup from {choice}?",
+                                f"Restore tags, segment title and any backed-up artwork in {file.file} from {choice}?",
                                 QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel) == QMessageBox.Yes:
             if self.save_files([file], restore=entries[labels.index(choice)]):
                 self.update_metadata_display(file.metadata)

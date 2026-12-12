@@ -1,0 +1,145 @@
+"""Manage one unambiguous primary cover without touching other attachments."""
+import base64
+from dataclasses import dataclass, field
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+from PyQt5 import QtCore, QtGui, QtWidgets as W
+
+from metadata_backup import identify
+
+MAX_BYTES = 16 * 1024 * 1024
+NAME = re.compile(r'(cover|poster)\.(jpg|jpeg|png)', re.I)
+
+
+def image_format(data):
+    if not 0 < len(data) <= MAX_BYTES:
+        raise ValueError('Choose an image up to 16 MiB.')
+    buffer = QtCore.QBuffer()
+    buffer.setData(data)
+    buffer.open(QtCore.QIODevice.ReadOnly)
+    reader = QtGui.QImageReader(buffer)
+    fmt = bytes(reader.format())
+    if fmt not in (b'jpeg', b'png'):
+        raise ValueError('Choose a JPEG or PNG image.')
+    size = reader.size()
+    if size.isEmpty() or size.width() * size.height() > 24000000:
+        raise ValueError('Choose a readable image up to 24 megapixels.')
+    reader.setScaledSize(size.scaled(400, 360, QtCore.Qt.KeepAspectRatio))
+    image = reader.read()
+    if image.isNull():
+        raise ValueError('Cannot decode the image.')
+    return ('png' if fmt == b'png' else 'jpg'), image
+
+
+@dataclass(frozen=True)
+class Cover:
+    name: str
+    data: bytes
+    description: str = ''
+    uid: int = field(default=None, compare=False)
+
+    def record(self):
+        return dict(name=self.name, data=base64.b64encode(self.data).decode('ascii'),
+                    description=self.description, uid=self.uid)
+
+    @classmethod
+    def from_record(cls, record):
+        if record is None:
+            return None
+        if (not isinstance(record, dict) or not isinstance(record.get('name'), str)
+                or not NAME.fullmatch(record['name']) or not isinstance(record.get('data'), str)
+                or not isinstance(record.get('description'), str)
+                or type(record.get('uid')) is not int or not 0 < record['uid'] < 2**64):
+            raise ValueError('Invalid cover backup.')
+        data = base64.b64decode(record['data'], validate=True)
+        image_format(data)
+        return cls(record['name'], data, record['description'], record['uid'])
+
+
+def read_cover(filename, merge, extract):
+    attachments = identify(merge, filename).get('attachments', [])
+    covers = [a for a in attachments if NAME.fullmatch(a['file_name'])]
+    if not covers:
+        return None
+    if len(covers) != 1:
+        raise ValueError('Multiple cover or poster attachments found. No artwork will be changed.')
+    item = covers[0]
+    uid = item['properties'].get('uid')
+    if not uid or sum(a['properties'].get('uid') == uid for a in attachments) != 1:
+        raise ValueError('The artwork has no unique attachment ID.')
+    if item['size'] > MAX_BYTES:
+        raise ValueError('Embedded artwork exceeds 16 MiB.')
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / 'image'
+        result = subprocess.run([extract, str(filename), 'attachments', f"{item['id']}:{path}"],
+                                capture_output=True, text=True)
+        if result.returncode not in (0, 1) or not path.exists() or path.stat().st_size != item['size']:
+            raise ValueError('Could not extract the embedded artwork.')
+        data = path.read_bytes()
+    image_format(data)
+    return Cover(item['file_name'], data, item.get('description', ''), uid)
+
+
+def attachment_args(folder, previous, desired):
+    if previous == desired:
+        return []
+    if desired is None:
+        return ['--delete-attachment', f'={previous.uid}']
+    fmt, _ = image_format(desired.data)
+    path = Path(folder) / ('image.' + fmt)
+    path.write_bytes(desired.data)
+    args = ['--attachment-name', desired.name, '--attachment-mime-type',
+            'image/jpeg' if fmt == 'jpg' else 'image/png',
+            '--attachment-description', desired.description]
+    if previous:
+        return args + ['--replace-attachment', f'={previous.uid}:{path}']
+    if desired.uid:
+        args += ['--attachment-uid', str(desired.uid)]
+    return args + ['--add-attachment', str(path)]
+
+
+class ArtworkDialog(W.QDialog):
+    def __init__(self, parent, file):
+        super().__init__(parent)
+        self.setWindowTitle('Artwork — ' + file.metadata['file_name'])
+        self.cover = file.metadata['tags']['cover']
+        layout = W.QVBoxLayout(self)
+        self.preview = W.QLabel()
+        self.preview.setAlignment(QtCore.Qt.AlignCenter)
+        self.preview.setMinimumSize(400, 360)
+        layout.addWidget(self.preview)
+        self.caption = W.QLabel()
+        layout.addWidget(self.caption)
+        buttons = W.QDialogButtonBox(W.QDialogButtonBox.Cancel)
+        buttons.addButton('Choose image…', W.QDialogButtonBox.ActionRole).clicked.connect(self.choose)
+        self.remove = buttons.addButton('Remove', W.QDialogButtonBox.ActionRole)
+        self.remove.clicked.connect(lambda: self.show_cover(None))
+        buttons.addButton('Apply', W.QDialogButtonBox.AcceptRole)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.show_cover(self.cover)
+
+    def show_cover(self, cover):
+        self.cover = cover
+        self.remove.setEnabled(cover is not None)
+        if cover is None:
+            self.preview.setText('No primary artwork')
+            self.caption.setText('Choose a JPEG or PNG cover. Changes take effect on Save.')
+        else:
+            self.preview.setPixmap(QtGui.QPixmap.fromImage(image_format(cover.data)[1]))
+            self.caption.setText(f'{cover.name}  ·  {len(cover.data) / 1024:.1f} KiB  ·  Changes take effect on Save.')
+
+    def choose(self):
+        name, _ = W.QFileDialog.getOpenFileName(self, 'Choose artwork', '', 'Images (*.png *.jpg *.jpeg *.PNG *.JPG *.JPEG)')
+        if name:
+            try:
+                with open(name, 'rb') as stream:
+                    data = stream.read(MAX_BYTES + 1)
+                fmt, _ = image_format(data)
+                self.show_cover(Cover('cover.' + fmt, data))
+            except (OSError, ValueError) as err:
+                W.QMessageBox.warning(self, 'Cannot use image', str(err))
