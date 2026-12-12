@@ -207,15 +207,39 @@ def checks(files):
         yield issues
 
 
+def quality(file):
+    tags = file.metadata['tags']
+    if file.read_error:
+        return 0, 'Check MKVToolNix and file access, then reopen this file.'
+    fields = ['title', 'description', 'genres', 'date_released']
+    if file.is_tvshow():
+        fields.extend(['show', 'season', 'episode'])
+    missing = [field for field in fields if not str(tags.get(field, '')).strip()
+               or tags.get(field) in (None, [])]
+    if 'date_released' not in missing and not valid_date(tags['date_released']):
+        missing.append('date_released')
+    score = round(100 * (len(fields) - len(missing)) / len(fields))
+    advice = []
+    if missing:
+        labels = ['release date' if name == 'date_released' else name for name in missing]
+        advice.append('Enter ' + ', '.join(labels) + ' or use TMDB lookup.')
+    return score, ' '.join(advice)
+
+
 class MetadataChecks(W.QDialog):
     def __init__(self, parent, files):
         super().__init__(parent)
-        self.setWindowTitle('Search library and check metadata')
-        self.resize(850, 450)
+        self.setWindowTitle('Metadata quality and library search')
+        self.resize(950, 520)
         layout = W.QVBoxLayout(self)
         issues = list(checks(files))
         count = sum(bool(row) for row in issues)
         layout.addWidget(W.QLabel(f'{count} of {len(files)} files need review. Checks include pending edits.'))
+        scores = [quality(file) for file in files]
+        self.completeness = W.QProgressBar()
+        self.completeness.setFormat('Average completeness · %p%')
+        self.completeness.setToolTip('Title, description, genres and valid release date. TV also requires show, season and episode.')
+        layout.addWidget(self.completeness)
         filters = W.QHBoxLayout()
         self.query = W.QLineEdit()
         self.query.setPlaceholderText('Title, show or filename')
@@ -241,16 +265,22 @@ class MetadataChecks(W.QDialog):
         for problem, total in sorted(totals.items()):
             self.filter.addItem(f'{problem} ({total})', problem)
         layout.addWidget(self.filter)
-        table = self.table = W.QTableWidget(len(files), 3)
-        table.setHorizontalHeaderLabels(['File', 'State', 'Findings'])
+        table = self.table = W.QTableWidget(len(files), 4)
+        table.setHorizontalHeaderLabels(['File', 'State', 'Complete', 'Findings and suggested fixes'])
         table.horizontalHeader().setStretchLastSection(True)
         table.setColumnWidth(0, 270)
         table.setSelectionBehavior(W.QAbstractItemView.SelectRows)
         table.setSelectionMode(W.QAbstractItemView.SingleSelection)
         table.setEditTriggers(W.QAbstractItemView.NoEditTriggers)
         for row, (file, problems) in enumerate(zip(files, issues)):
+            score, advice = scores[row]
+            if 'Duplicate episode' in problems:
+                advice += ' Check episode numbers in Series Overview.'
+            if 'TMDB type mismatch' in problems:
+                advice += ' Confirm the media type and repeat TMDB lookup.'
+            summary = (' · '.join(problems) or 'No issues found') + ('\n' + advice.strip() if advice else '')
             for col, text in enumerate((file.metadata['file_name'], 'Edited' if file.changes else 'Unchanged',
-                                        ' · '.join(problems) or 'No issues found')):
+                                        f'{score}%', summary)):
                 item = W.QTableWidgetItem(text)
                 item.setToolTip(file.file if col == 0 else text)
                 table.setItem(row, col, item)
@@ -280,7 +310,11 @@ class MetadataChecks(W.QDialog):
                           or (kind is not None and str(tags['media_type']) != kind)
                           or (self.genre.currentIndex() > 0 and self.genre.currentText() not in tags['genres']))
                 table.setRowHidden(row, hidden)
-            self.select_listed.setEnabled(any(not table.isRowHidden(i) for i in range(len(files))))
+            visible = [score for i, (score, _) in enumerate(scores) if not table.isRowHidden(i)]
+            self.select_listed.setEnabled(bool(visible))
+            self.completeness.setValue(round(sum(visible) / len(visible)) if visible else 0)
+
+        filter_rows()
 
         for dropdown in (self.filter, self.kind, self.genre):
             dropdown.currentIndexChanged.connect(filter_rows)

@@ -396,7 +396,7 @@ def test_tv_lookup_uses_the_files_own_show(window, media_file, monkeypatch):
     select(win, 0, 1)
     win.media_file_metadata_lookup()
     run_lookup(win)
-    assert searched == ['Show Name', 'Show Name']
+    assert searched == ['Show Name']  # One cached search, two distinct episode lookups.
     assert titles(win) == ['Episode 1', 'Episode 2']
 
 

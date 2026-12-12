@@ -1,5 +1,8 @@
 """TMDB poster selection and matching a selection of episodes against a single season."""
-from collections import Counter
+from collections import Counter, OrderedDict
+from hashlib import sha256
+from threading import Lock
+from time import monotonic
 import re
 
 import requests
@@ -10,7 +13,37 @@ from PyQt5.QtGui import QPixmap
 from artwork import MAX_BYTES, Cover, image_format
 
 
+class LookupCache:
+    """Bound successful results in memory. Callers treat cached records as read-only."""
+    def __init__(self, limit=128, ttl=900):
+        self.limit, self.ttl = limit, ttl
+        self.items = OrderedDict()
+        self.lock = Lock()
+
+    def get(self, key, fetch):
+        with self.lock:
+            if key in self.items:
+                expires, value = self.items.pop(key)
+                if expires > monotonic():
+                    self.items[key] = expires, value
+                    return value
+        value = fetch()
+        with self.lock:
+            self.items[key] = monotonic() + self.ttl, value
+            while len(self.items) > self.limit:
+                self.items.popitem(last=False)
+        return value
+
+
+responses = LookupCache()
+
+
 def request(key, endpoint, **params):
+    identity = sha256(key.encode()).digest(), endpoint, tuple(sorted(params.items()))
+    return responses.get(identity, lambda: _request(key, endpoint, **params))
+
+
+def _request(key, endpoint, **params):
     try:
         with requests.get('https://api.themoviedb.org/3/' + endpoint,
                           params=dict(params, api_key=key), timeout=(5, 20), allow_redirects=False) as response:

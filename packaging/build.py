@@ -7,9 +7,12 @@ import subprocess
 import sys
 import tempfile
 
+import icons
+
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / 'dist'
+APP_ID = 'io.github.centove.tagmkv'
 VERSION = os.environ.get('TAGMKV_VERSION', '0.0.0')
 if not re.fullmatch(r'\d+\.\d+\.\d+', VERSION):
     raise SystemExit('Set TAGMKV_VERSION to a three-part version like 1.2.3.')
@@ -22,13 +25,22 @@ def run(*args, **kwargs):
 def debian(folder, bundle):
     arch = subprocess.check_output(['dpkg', '--print-architecture'], text=True).strip()
     package = folder / 'deb'
-    shutil.copytree(bundle, package / 'opt/tagmkv', symlinks=True)
+    shutil.copytree(bundle, package / 'usr/lib/tagmkv', symlinks=True)
     (package / 'usr/bin').mkdir(parents=True)
-    (package / 'usr/bin/tagmkv').symlink_to('/opt/tagmkv/tagmkv')
-    (package / 'usr/share/applications').mkdir(parents=True)
-    (package / 'usr/share/applications/tagmkv.desktop').write_text(
-        '[Desktop Entry]\nType=Application\nName=tagmkv\nExec=/opt/tagmkv/tagmkv %F\n'
-        'Terminal=false\nCategories=AudioVideo;Video;\nMimeType=video/x-matroska;\n')
+    (package / 'usr/bin/tagmkv').symlink_to('../lib/tagmkv/tagmkv')
+
+    def install(source, destination):
+        target = package / 'usr/share' / destination
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+
+    for category, suffix in [('applications', '.desktop'), ('metainfo', '.metainfo.xml')]:
+        name = APP_ID + suffix
+        install(ROOT / 'packaging' / name, f'{category}/{name}')
+    install(ROOT / 'packaging/tagmkv.svg', f'icons/hicolor/scalable/apps/{APP_ID}.svg')
+    for size in (16, 24, 32, 48, 64, 128, 256, 512):
+        install(folder / f'{size}.png', f'icons/hicolor/{size}x{size}/apps/{APP_ID}.png')
+    install(ROOT / 'LICENSE', 'doc/tagmkv/copyright')
     (package / 'DEBIAN').mkdir()
     (package / 'DEBIAN/control').write_text(
         f'Package: tagmkv\nVersion: {VERSION}\nArchitecture: {arch}\nSection: video\nPriority: optional\n'
@@ -43,7 +55,7 @@ def debian(folder, bundle):
     archive = OUTPUT / f'tagmkv_{VERSION}_{arch}.deb'
     run('dpkg-deb', '--root-owner-group', '-Zgzip', '--build', package, archive)
     run('dpkg-deb', '--extract', archive, folder / 'installed')
-    check(folder / 'installed/opt/tagmkv/tagmkv')
+    check(folder / 'installed/usr/bin/tagmkv')
 
 
 def check(executable):
@@ -51,8 +63,16 @@ def check(executable):
 
 
 def build(folder):
+    icons.render(folder)
+    (folder / 'VERSION').write_text(VERSION, encoding='ascii')
+    native_icon = []
+    if sys.platform == 'win32':
+        native_icon = ['--icon', folder / 'tagmkv.ico']
+    elif sys.platform == 'darwin':
+        native_icon = ['--icon', folder / 'tagmkv.icns', '--osx-bundle-identifier', APP_ID]
     resources = [f'--add-data={ROOT}/{asset}' for asset in ('ui:ui', 'matroskatags.dtd:.', 'LICENSE:.')]
-    run(sys.executable, '-m', 'PyInstaller', '--windowed', '--onedir', '--name=tagmkv',
+    resources.extend([f'--add-data={folder}/VERSION:.', f'--add-data={folder}/256.png:packaging'])
+    run(sys.executable, '-m', 'PyInstaller', *native_icon, '--windowed', '--onedir', '--name=tagmkv',
         '--distpath', folder / 'dist', '--workpath', folder / 'work', '--specpath', folder,
         # Supported PyQt5 wheels provide PyQt5.sip instead of legacy top-level sip.
         '--exclude-module=sip', '--hidden-import=PyQt5.sip', '--log-level=WARN', *resources, str(ROOT / 'tagmkv.py'))
@@ -79,7 +99,7 @@ def build(folder):
             run('hdiutil', 'detach', mounted)
     elif sys.platform == 'win32':
         compiler = shutil.which('iscc') or r'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
-        run(compiler, f'/DBundle={bundle}', f'/DVersion={VERSION}', f'/O{OUTPUT}', ROOT / 'packaging/windows.iss')
+        run(compiler, f'/DIcon={folder / "tagmkv.ico"}', f'/DBundle={bundle}', f'/DVersion={VERSION}', f'/O{OUTPUT}', ROOT / 'packaging/windows.iss')
 
         if os.environ.get('GITHUB_ACTIONS') != 'true':
             return
