@@ -1,0 +1,39 @@
+<!-- Based on https://raw.githubusercontent.com/nmaier/mkvtoolnix/master/examples/matroskatags.dtd
+     Added missing leaf declarations and modern MKVToolNix language and binary fields. -->
+<!ELEMENT Name (#PCDATA)>
+<!ELEMENT String (#PCDATA)>
+<!ELEMENT Binary (#PCDATA)>
+<!ATTLIST Binary format CDATA #IMPLIED>
+<!ELEMENT TagLanguageBCP47 (#PCDATA)>
+<!ELEMENT TagLanguageIETF (#PCDATA)>
+<!ELEMENT TagDefault (#PCDATA)>
+<!ELEMENT Tags (Tag*)>
+<!ELEMENT Tag (
+          Targets,
+          Simple*)>
+
+<!ELEMENT Targets (
+          TrackUID*,
+          ChapterUID*,
+          AttachmentUID*,
+          EditionUID*,
+          TargetType?,
+          TargetTypeValue?)>
+
+<!ELEMENT TrackUID (#PCDATA)>
+<!ELEMENT ChapterUID (#PCDATA)>
+<!ELEMENT AttachmentUID (#PCDATA)>
+<!ELEMENT EditionUID (#PCDATA)>
+<!ELEMENT TargetType (#PCDATA)>
+<!ELEMENT TargetTypeValue (#PCDATA)>
+
+<!ELEMENT Simple (
+          Name,
+          String?,
+          Binary?,
+          TagLanguage?,
+          (TagLanguageBCP47|TagLanguageIETF)?,
+          (DefaultLanguage|TagDefault)?,
+          Simple*)>
+<!ELEMENT TagLanguage (#PCDATA)>
+<!ELEMENT DefaultLanguage (#PCDATA)>

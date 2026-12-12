@@ -302,10 +302,28 @@ def xml_safe(text):
 
 def is_preferred_language(simple):
     """True if a SimpleTag is a default tag in English or no particular language."""
-    if (simple.findtext('TagDefault') or '1').strip() == '0':
+    if (simple.findtext('TagDefault') or simple.findtext('DefaultLanguage') or '1').strip() == '0':
         return False
-    language = (simple.findtext('TagLanguageBCP47') or simple.findtext('TagLanguage') or 'und').strip().lower()
+    language = (simple.findtext('TagLanguageBCP47') or simple.findtext('TagLanguageIETF')
+                or simple.findtext('TagLanguage') or 'und').strip().lower()
     return language in PREFERRED_LANGUAGES or language.startswith('en-')
+
+
+def validate_tag_xml(root):
+    """Order preserved fields as required by the bundled DTD. Never load a file-supplied DTD."""
+    orders = {
+        'Targets': ('TrackUID', 'ChapterUID', 'AttachmentUID', 'EditionUID', 'TargetType', 'TargetTypeValue'),
+        'Simple': ('Name', 'String', 'Binary', 'TagLanguage', 'TagLanguageBCP47', 'TagLanguageIETF',
+                   'DefaultLanguage', 'TagDefault', 'Simple'),
+    }
+    for node in root.iter('Targets', 'Simple'):
+        order = orders[node.tag]
+        node[:] = sorted(node, key=lambda child: order.index(child.tag) if child.tag in order else len(order))
+    try:
+        with open(os.path.join(APP_DIR, 'matroskatags.dtd'), 'rb') as source:
+            ET.DTD(source).assertValid(root)
+    except (OSError, ET.LxmlError) as err:
+        raise ValueError(f"Tag XML validation failed: {err}") from err
 
 
 #
@@ -337,6 +355,8 @@ class MediaFile():
         self.changes = False
         # SimpleTags read from the file that tagmkv does not edit, written back as they are. See read_tags.
         self.extra_tags = []
+        self.tag_templates = {}
+        self.read_error = None
 
         # get some sane defaults for the file.
         self.parse_filename(os.path.basename(file))
@@ -440,10 +460,12 @@ class MediaFile():
             except subprocess.CalledProcessError as err:
                 # mkvextract reports its errors on stdout, so show both streams.
                 output = ((err.stdout or '') + (err.stderr or '')).strip()
+                self.read_error = str(err)
                 log.warning("Could not read tags from %s: mkvextract exited with status %d%s", self.file,
                             err.returncode, f": {output}" if output else '')
                 return
             except OSError as err:
+                self.read_error = str(err)
                 log.warning("Could not read tags from %s: %s", self.file, err)
                 return
             # mkvextract writes nothing at all for a file without global tags.
@@ -453,10 +475,22 @@ class MediaFile():
             try:
                 root = parse_tag_xml(temp_file)
             except ET.XMLSyntaxError as err:
+                self.read_error = str(err)
                 log.warning("Could not read tags from %s: the tag XML is malformed: %s", self.file, err)
                 return
         finally:
             os.remove(temp_file)
+        if (root.tag != 'Tags' or any(child.tag != 'Tag' for child in root if isinstance(child.tag, str))
+                or any(not self.simple_name(simple) for simple in root.iter('Simple'))):
+            self.read_error = 'Unexpected tag XML structure'
+            log.warning("%s in %s", self.read_error, self.file)
+            return
+        # Older mkvextract versions can return track tags even with --global-tags.
+        # mkvpropedit preserves UID-targeted tags separately during a global edit.
+        for tag in root.findall('Tag'):
+            if any(tag.find('Targets/' + uid) is not None
+                   for uid in ('TrackUID', 'ChapterUID', 'EditionUID', 'AttachmentUID')):
+                root.remove(tag)
         self.read_tags(root)
 
     #
@@ -473,11 +507,16 @@ class MediaFile():
     def read_tags(self, root):
         found = {'cast': [], 'crew': [], 'genres': []}
         self.extra_tags = []
+        self.tag_templates = {}
+        self.read_error = None
         tv_layout = self.is_tv_layout(root)
+        # A translation may live in a separate Tag at the same level.
+        preferred = {(self.tag_level(tag), self.simple_name(simple))
+                     for tag in root.findall('Tag') for simple in tag.findall('Simple')
+                     if simple.find('String') is not None and is_preferred_language(simple)}
         for tag in root.findall('Tag'):
             level = self.tag_level(tag)
             simples = tag.findall('Simple')
-            preferred = {self.simple_name(simple) for simple in simples if is_preferred_language(simple)}
             extras = []
             for simple in simples:
                 name = self.simple_name(simple)
@@ -485,16 +524,25 @@ class MediaFile():
                 if not name:
                     continue
                 read = False
-                if value is not None and (name not in preferred or is_preferred_language(simple)):
+                key = (level, name)
+                if name in ('TITLE', 'SUBTITLE', 'DESCRIPTION', 'DATE_RELEASED', 'PART_NUMBER', 'TMDB',
+                            'CONTENT_TYPE', 'SHOW', 'SEASON', 'EPISODE') and key in self.tag_templates:
+                    extras.append(copy.deepcopy(simple))
+                    continue
+                if value is not None and (key not in preferred or is_preferred_language(simple)):
                     if level == TARGET_COLLECTION and tv_layout:
                         read = self.read_show_tag(found, name, value)
                     elif level == TARGET_SEASON and tv_layout:
                         if name == 'PART_NUMBER':
-                            found['season'] = self.to_int(value)
-                            read = True
+                            number = self.part_number(value)
+                            if number is not None:
+                                found['season'] = number
+                                read = True
                     elif level == TARGET_ITEM:
                         read = self.read_item_tag(found, name, value, simple)
-                if not read:
+                if read:
+                    self.tag_templates.setdefault(key, []).append(copy.deepcopy(simple))
+                else:
                     extras.append(copy.deepcopy(simple))
             if extras:
                 targets = tag.find('Targets')
@@ -510,7 +558,7 @@ class MediaFile():
             del found['genres']
         if found.get('tmdb') and '/' in found['tmdb']:
             found['tmdb_id'] = found['tmdb'].split('/', 1)[1]
-        if 'show' in found:
+        if tv_layout or 'show' in found:
             found['media_type'] = str(10)
         self.metadata['tags'].update(found)
 
@@ -518,7 +566,10 @@ class MediaFile():
     def tag_level(tag):
         """The TargetTypeValue of a Tag element. The spec's default, 50, when it has none."""
         level = (tag.findtext('Targets/TargetTypeValue') or '').strip()
-        return int(level) if level.isdigit() else TARGET_ITEM
+        try:
+            return int(level) if level.isdecimal() else TARGET_ITEM
+        except ValueError:
+            return TARGET_ITEM
 
     @staticmethod
     def simple_name(simple):
@@ -563,11 +614,24 @@ class MediaFile():
             return False
         return True
 
+    @classmethod
+    def character_tag(cls, actor):
+        characters = [child for child in actor.findall('Simple')
+                      if cls.simple_name(child) == 'CHARACTER' and child.find('String') is not None]
+        return next((child for child in characters if is_preferred_language(child)),
+                    characters[0] if characters else None)
+
     def read_item_tag(self, found, name, value, simple):
-        if name == 'TITLE':
+        if name in ('PART_NUMBER', 'SEASON', 'EPISODE'):
+            number = self.part_number(value)
+            if number is None:
+                return False
+            if name == 'PART_NUMBER':
+                found['episode'] = number
+            else:
+                found.setdefault(name.lower(), number)
+        elif name == 'TITLE':
             found['title'] = value
-        elif name == 'PART_NUMBER':
-            found['episode'] = self.to_int(value)
         elif name in ('DESCRIPTION', 'DATE_RELEASED', 'SUBTITLE'):
             found[name.lower()] = value
         elif name == 'SUMMARY':
@@ -588,16 +652,9 @@ class MediaFile():
             found.setdefault('media_type', value)
         elif name == 'SHOW':
             found.setdefault('show', value)
-        elif name == 'SEASON':
-            found.setdefault('season', self.to_int(value))
-        elif name == 'EPISODE':
-            found.setdefault('episode', self.to_int(value))
         elif name == 'ACTOR':
-            actor = {'actor': value, 'character': ''}
-            for child in simple.findall('Simple'):
-                if (child.findtext('Name') or '').strip() == 'CHARACTER':
-                    actor['character'] = child.findtext('String') or ''
-            found['cast'].append(actor)
+            character = self.character_tag(simple)
+            found['cast'].append({'actor': value, 'character': character.findtext('String') if character is not None else ''})
         elif name not in NON_CREW_ITEM_TAGS:
             job = LEGACY_CREW_TAGS.get(name, name)
             if job not in CREW_TAGS and not job.startswith('_'):
@@ -606,13 +663,6 @@ class MediaFile():
         else:
             return False
         return True
-
-    @staticmethod
-    def to_int(value):
-        try:
-            return int(str(value).strip())
-        except ValueError:
-            return 0
 
     def media_file_pack_genres(self, tags):
         if tags:
@@ -670,27 +720,46 @@ class MediaFile():
         except ValueError:
             return None
 
-    #
-    # Put the SimpleTags read_tags kept back in. They go in the tag we wrote at the same level, or in a tag of their
-    # own if we wrote none there. A kept tag that would compete with one we wrote (same name, also the default
-    # language) is left out: the value we wrote replaces it.
-    #
+    def restore_tag_details(self, root):
+        """Keep language fields and nested metadata on the values they originally described."""
+        templates = {key: list(values) for key, values in self.tag_templates.items()}
+        for tag in root.findall('Tag'):
+            level = self.tag_level(tag)
+            for simple in tag.findall('Simple'):
+                name = self.simple_name(simple)
+                candidates = templates.get((level, name))
+                if not candidates:
+                    continue
+                value = simple.findtext('String')
+                # Never transfer one person's details to a replacement or reordered cast member.
+                if name in ('GENRE', 'ACTOR', *CREW_TAGS) or name.startswith('_'):
+                    original = next((s for s in candidates if s.findtext('String') == value), None)
+                    if original is None:
+                        continue
+                else:
+                    original = candidates[0]
+                candidates.remove(original)
+                restored = copy.deepcopy(original)
+                restored.find('String').text = value
+                if name == 'ACTOR':
+                    previous = self.character_tag(restored)
+                    character = simple.find('Simple')
+                    if previous is None and character is not None:
+                        restored.append(character)
+                    elif previous is not None and character is None:
+                        restored.remove(previous)
+                    elif previous is not None:
+                        previous.find('String').text = character.findtext('String')
+                tag.replace(simple, restored)
+
     def add_extra_tags(self, root):
         written = {self.tag_level(tag): tag for tag in root.findall('Tag')}
         for level, targets, simples in self.extra_tags:
-            tag = written.pop(level, None)
+            tag = written.get(level)
             if tag is None:
                 tag = ET.SubElement(root, 'Tag')
                 tag.append(copy.deepcopy(targets))
-                names = set()
-            else:
-                names = {self.simple_name(simple) for simple in tag.findall('Simple')}
-            for simple in simples:
-                if self.simple_name(simple) in names and is_preferred_language(simple):
-                    continue
-                tag.append(copy.deepcopy(simple))
-            if tag.find('Simple') is None:
-                root.remove(tag)
+            tag.extend(copy.deepcopy(simples))
 
     #
     # Build the global tags. A movie is one tag at level 50 (MOVIE). A TV episode is split over the levels the
@@ -736,7 +805,9 @@ class MediaFile():
         for tag in root.findall('Tag'):
             if tag.find('Simple') is None:
                 root.remove(tag)
+        self.restore_tag_details(root)
         self.add_extra_tags(root)
+        validate_tag_xml(root)
         # Generate the xml file.
         return ET.tostring(root, xml_declaration=True, pretty_print=True, encoding='UTF-8',
                              doctype='<!DOCTYPE Tags SYSTEM "matroskatags.dtd">')
@@ -2257,6 +2328,10 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
     def write_tags_quietly(self, mediafile):
         '''Write the tags as write_tags does, without a message box on failure. Returns (ok, mkvpropedit output).'''
+        if mediafile.read_error is not None:
+            message = f"Original tags could not be read. Reopen the file before saving. {mediafile.read_error}"
+            log.error("%s not saved: %s", mediafile.file, message)
+            return False, message
         log.info("Saving tags to %s", mediafile.file)
         try:
             xml = mediafile.GenerateXML()

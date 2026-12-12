@@ -77,6 +77,15 @@ Previous and Next beside Lookup (Alt+Left and Alt+Right, also in the View menu) 
 selected files, or through the whole list when one file or none is selected. Edits are kept in each file as you
 make them, so moving to another file loses nothing; they are written when the file is saved.
 
+## XML validation
+Keep `matroskatags.dtd` alongside `tagmkv.py`. Before saving, tagmkv validates the generated global tags
+offline against this local adaptation of the [MKVToolNix example DTD](https://raw.githubusercontent.com/nmaier/mkvtoolnix/master/examples/matroskatags.dtd).
+It adds the missing Name, String and Binary declarations, binary format attributes and newer language fields.
+The DTD checks XML structure. MKVToolNix still checks the values when applying the tags.
+
+If tag extraction or parsing fails, tagmkv blocks saving that file to protect its existing tags.
+Check the log, resolve the problem and reopen the file. Other files in a batch can still be saved.
+
 This works for me and my layout, feel free to modify and send pull requests for enhancements/fixes.
 
 
