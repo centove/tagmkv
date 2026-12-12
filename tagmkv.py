@@ -34,6 +34,9 @@ from tmdbv3api import *
 from tmdbv3api.exceptions import TMDbException
 
 import exchange
+import translations
+import review_tools
+from session_recovery import Journal
 import tmdb_tools
 from editing_dialogs import Credits, ImportReview, SaveBatch, SaveProgress
 from metadata_backup import Backups, segment_info
@@ -403,6 +406,7 @@ class MediaFile():
             self.read_error = str(err)
             log.warning("Could not read tags from %s: %s", self.file, err)
         self.metadata['tags']['custom'], self.protected_names = self.custom_fields()
+        self.metadata['tags'].setdefault('translations', {})
         self.undo_stack = deque(maxlen=100)
         self.redo_stack = deque(maxlen=100)
         self.snapshot()
@@ -633,6 +637,11 @@ class MediaFile():
                             'CONTENT_TYPE', 'SHOW', 'SEASON', 'EPISODE') and key in self.tag_templates:
                     extras.append(copy.deepcopy(simple))
                     continue
+                # A non-default translation must never become the primary field on reopen.
+                if (level == TARGET_ITEM and name in translations.FIELDS and
+                        (simple.findtext('TagDefault') or simple.findtext('DefaultLanguage')) == '0'):
+                    extras.append(copy.deepcopy(simple))
+                    continue
                 if value is not None and (key not in preferred or is_preferred_language(simple)):
                     if level == TARGET_COLLECTION and tv_layout:
                         read = self.read_show_tag(found, name, value)
@@ -666,6 +675,7 @@ class MediaFile():
         if tv_layout or 'show' in found:
             found['media_type'] = str(10)
         self.metadata['tags'].update(found)
+        self.metadata['tags']['translations'] = translations.read(self)[0]
 
     @staticmethod
     def tag_level(tag):
@@ -1020,6 +1030,8 @@ class MediaFile():
         else:
             self.add_extra_tags(root)
         changed = self.changed_fields()
+        if 'translations' in changed:
+            translations.merge(self, root, xml_safe)
         if 'custom' in changed:
             self.merge_custom(root)
         # A filename can supply season/episode numbers that were never written to disk.
@@ -1197,6 +1209,7 @@ SETTINGS_DEFAULTS = {
     'paths/last_open_dir': '',
     # How much goes to the console and the log window: DEBUG, INFO, WARNING, ERROR or CRITICAL.
     'logging/level': DEFAULT_LOG_LEVEL,
+    'backups/keep': '10',
 }
 
 
@@ -1214,6 +1227,14 @@ def set_setting(name, value):
     settings = app_settings()
     settings.setValue(name, (value or '').strip() or SETTINGS_DEFAULTS[name])
     settings.sync()
+
+
+def backup_limit():
+    try:
+        keep = int(get_setting('backups/keep'))
+    except ValueError:
+        return 10
+    return keep if 1 <= keep <= 2147483647 else 10
 
 
 def write_default_settings():
@@ -1552,6 +1573,14 @@ class SettingsDialog(QDialog):
             form.addRow('', note)
         layout.addWidget(tmdb)
 
+        backups = QtWidgets.QGroupBox('Metadata backups')
+        self.backup_count = QtWidgets.QSpinBox()
+        self.backup_count.setRange(1, 2147483647)
+        self.backup_count.setValue(backup_limit())
+        self.backup_count.setToolTip('Older backups are pruned on the next backup of each file.')
+        QtWidgets.QFormLayout(backups).addRow('Backups to keep per file', self.backup_count)
+        layout.addWidget(backups)
+
         logging_box = QtWidgets.QGroupBox('Logging')
         form = QtWidgets.QFormLayout(logging_box)
         self.log_level = QtWidgets.QComboBox()
@@ -1597,6 +1626,7 @@ class SettingsDialog(QDialog):
         """
         for tool in self.TOOLS:
             set_setting(f'tools/{tool}', self.tool_edits[tool].text())
+        set_setting('backups/keep', str(self.backup_count.value()))
         level = self.log_level.currentText()
         if level != parse_log_level(get_setting('logging/level')):
             log.info("Log level set to %s", level)
@@ -1630,6 +1660,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.updating_display = False
         self.setupUi(self)
         self.model = MediaFileModel()
+        self.journal = Journal(self, app_settings().fileName())
         self.media_file_view.setModel(self.model)
         self.setup_media_types()
         self.setup_cast_model()
@@ -1800,6 +1831,8 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.menuEdit.addSeparator()
         self.actionBulk = self.menuEdit.addAction('Edit Selected Files…', self.bulk_edit)
         self.actionBulk.setShortcut('Ctrl+Shift+E')
+        self.actionTransfer = self.menuEdit.addAction('Copy Metadata and Templates…', self.transfer_metadata)
+        self.actionTranslations = self.menuEdit.addAction('Translations…', self.edit_translations)
         self.actionCustom = self.menuEdit.addAction('Custom Tags…', self.edit_custom)
         self.actionArtwork = self.menuEdit.addAction('Artwork…', self.edit_artwork)
         self.menuEdit.addSeparator()
@@ -1905,6 +1938,9 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.menuView.addAction(self.actionShowLog)
         self.actionSearch = self.menuView.addAction('Search Library…', self.metadata_checks)
         self.actionSearch.setShortcut('Ctrl+F')
+        self.actionCompare = self.menuView.addAction('Pending Changes…', self.compare_edits)
+        self.actionCompare.setShortcut('Ctrl+Shift+D')
+        self.actionSeries = self.menuView.addAction('Series Overview…', self.series_overview)
         self.actionChecks = self.menuView.addAction('Metadata Checks…', self.metadata_checks)
         # Open short the first time, a saved layout (see restore_window_state) keeps whatever height it was left at.
         self.log_dock_sized = False
@@ -2086,6 +2122,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         # Stop a load, and give it a moment to finish the file it is on, so it doesn't outlive the window.
         if self.cancel_load():
             self.load_pool.waitForDone(3000)
+        self.journal.close()
         self.log_window.detach()
         super().closeEvent(event)
 
@@ -2616,6 +2653,47 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         if current in files:
             self.update_metadata_display(current.metadata)
 
+    def compare_edits(self):
+        dialog = review_tools.Report(self, 'Pending changes', ['File', 'Field', 'Original', 'Pending'],
+                                     review_tools.differences(self.model.mediafiles),
+                                     'All open files compared with their last verified save or opening values.')
+        dialog.exec_()
+        dialog.deleteLater()
+
+    def series_overview(self):
+        dialog = review_tools.Report(self, 'Series overview',
+                                     ['Show', 'Season', 'Unique episodes', 'Missing', 'Duplicates'],
+                                     review_tools.seasons(self.model.mediafiles),
+                                     'Open files grouped by show and season. Gaps run from episode 1 to the highest open number.')
+        dialog.exec_()
+        dialog.deleteLater()
+
+    def transfer_metadata(self):
+        files = self.selected_media_files()
+        if not files:
+            self.statusbar.showMessage('Select destination files first.', 5000)
+            return
+        try:
+            dialog = review_tools.Transfer(self, files, self.current_media_file(), app_settings(), CREW_TAGS)
+        except ValueError as error:
+            QMessageBox.warning(self, 'Cannot open templates', str(error))
+            return
+        if dialog.exec_() == QDialog.Accepted:
+            for file, tags in dialog.updates:
+                self.media_file_filled(file, tags)
+            self.statusbar.showMessage(f'Updated {len(dialog.updates)} of {len(files)} selected files.', 5000)
+        dialog.deleteLater()
+
+    def edit_translations(self):
+        file = self.current_media_file()
+        if not file:
+            self.statusbar.showMessage('Select a file to translate.', 5000)
+            return
+        dialog = translations.Editor(self, file)
+        if dialog.exec_() == QDialog.Accepted:
+            self.apply_fields([file], {'translations': dialog.values})
+        dialog.deleteLater()
+
     def bulk_edit(self):
         files = self.selected_media_files()
         if not files:
@@ -2850,7 +2928,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             xml = mediafile.GenerateXML(for_save=True) if restore is None else None
             if mediafile.version is None or file_version(mediafile.file) != mediafile.version:
                 return False, 'File changed on disk. Reopen it before saving.'
-            store = Backups(app_settings().fileName(), mediafile.file)
+            store = Backups(app_settings().fileName(), mediafile.file, backup_limit())
             uid, old_title = segment_info(tool_path('mkvmerge'), mediafile.file)
             title = old_title
             if restore is not None:
@@ -2996,6 +3074,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         if self.is_looking_up():
             self.statusbar.showMessage('Finish the lookup before saving.', 5000)
             return 0
+        self.journal.flush()
         jobs = [copy.copy(file) for file in files]
         for job in jobs:
             job.metadata = copy.deepcopy(job.metadata)
@@ -3013,9 +3092,12 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
                 self.media_file_changed(file)
             else:
                 # Only a verified rollback advances a failed job's disk version.
-                if hasattr(job, 'version'):
+                if getattr(job, 'version', None) != getattr(file, 'version', None):
                     file.version = job.version
+                    if file in self.model.mediafiles:
+                        self.media_file_changed(file)
                 failed.append((file, output))
+        self.journal.flush()
         saved = len(results) - len(failed)
         message = f'Saved {saved} of {len(files)} file(s).'
         if len(results) < len(files):
@@ -3043,6 +3125,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         # Clears the current file too, so nothing is left pointing at a row about to go.
         self.media_file_view.selectionModel().clear()
         for file in to_close:
+            self.journal.forget(file)
             self.model.mediafiles.remove(file)
         self.model.layoutChanged.emit()
         self.clear_metadata_display()
@@ -3222,8 +3305,10 @@ if __name__ == '__main__':
         sys.exit(0)
     win = MainWindow(log_level=args.loglevel)
     win.show()
-    if args.files:
-        win.open_files(args.files)
+    recovered = win.journal.recover(MediaFile, file_version, CREW_TAGS)
+    paths = [path for path in args.files if os.path.abspath(path) not in recovered]
+    if paths:
+        win.open_files(paths)
 
     sys.exit(app.exec())
 
