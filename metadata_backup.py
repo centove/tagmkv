@@ -9,7 +9,7 @@ import tempfile
 from datetime import datetime, timezone
 
 
-def segment_info(command, filename):
+def identify(command, filename):
     result = subprocess.run([command, '-J', os.path.abspath(filename)], capture_output=True, encoding='utf-8')
     if result.returncode not in (0, 1):
         raise ValueError(f"Could not identify the segment with mkvmerge: {result.stderr or result.stdout}")
@@ -17,7 +17,11 @@ def segment_info(command, filename):
     container = data.get('container', {})
     if not container.get('supported') or 'properties' not in container:
         raise ValueError('mkvmerge could not identify the container.')
-    props = container['properties']
+    return data
+
+
+def segment_info(command, filename):
+    props = identify(command, filename)['container']['properties']
     return props.get('segment_uid'), props.get('title')
 
 
@@ -30,9 +34,11 @@ class Backups:
     def entries(self):
         return sorted(self.directory.glob('*.json'), reverse=True)
 
-    def create(self, version, uid, title, xml):
+    def create(self, version, uid, title, xml, artwork=None):
         stamp = datetime.now(timezone.utc).strftime('%Y-%m-%d %H-%M-%S.%f UTC')
         record = dict(filename=self.filename, identity=list(version[:2]), uid=uid, title=title, xml=xml)
+        if artwork is not None:
+            record.update(artwork)
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         path = self.directory / (stamp + '.json')
         with tempfile.NamedTemporaryFile(dir=self.directory, delete=False, mode='w', encoding='utf8') as stream:
@@ -56,11 +62,11 @@ class Backups:
                 logging.getLogger('tagmkv').warning('Could not prune %s: %s', old, err)
         return path
 
-    def read(self, path, version, uid):
+    def read(self, path, version, uid, *, full=False):
         data = json.loads(path.read_text(encoding='utf8'))
         if (not isinstance(data, dict) or data.get('filename') != self.filename
                 or data.get('identity') != list(version[:2]) or data.get('uid') != uid
                 or 'title' not in data or not isinstance(data['title'], (str, type(None)))
                 or not isinstance(data.get('xml'), str)):
             raise ValueError('Invalid backup or different MKV file.')
-        return data['xml'], data['title']
+        return data if full else (data['xml'], data['title'])
