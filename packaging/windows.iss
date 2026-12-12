@@ -3,6 +3,7 @@ AppName=tagmkv
 AppVersion={#Version}
 DefaultDirName={localappdata}\Programs\tagmkv
 PrivilegesRequired=lowest
+AllowNoIcons=yes
 OutputBaseFilename=tagmkv-{#Version}-setup
 UninstallDisplayIcon={app}\tagmkv.exe
 Compression=lzma2

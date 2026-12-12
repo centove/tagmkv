@@ -13,9 +13,10 @@ import re
 import datetime
 import subprocess
 import threading
+from time import monotonic
 import queue
 from collections import Counter, deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 import tempfile
 import shutil
 import copy
@@ -27,7 +28,6 @@ from PyQt5 import QtCore, QtGui, QtWidgets, uic
 from PyQt5.uic import loadUi
 from PyQt5.QtWidgets import QApplication, QFileDialog, QListWidgetItem, QMessageBox, QDialog
 from PyQt5.QtGui import QKeySequence, QColor, QStandardItemModel, QStandardItem, QPixmap
-from PyQt5.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply
 from PyQt5.QtCore import ( Qt, QDate, QUrl, QModelIndex, QItemSelectionModel, QObject, pyqtSignal, QRunnable,
                          pyqtSlot, QThreadPool, QSettings, QTimer)
 from tmdbv3api import *
@@ -37,7 +37,7 @@ import exchange
 import tmdb_tools
 from editing_dialogs import Credits, ImportReview, SaveBatch, SaveProgress
 from metadata_backup import Backups, segment_info
-from artwork import ArtworkDialog, Cover, attachment_args, read_cover
+from artwork import ROLES, ArtworkDialog, Cover, attachment_args, read_cover
 from library_tools import BulkEdit, CustomTags, MetadataChecks, CUSTOM_NAME
 
 # Where tagmkv.py lives, so UI files are found wherever it is run or imported from.
@@ -407,17 +407,17 @@ class MediaFile():
         self.redo_stack = deque(maxlen=100)
         self.snapshot()
 
-    def disk_cover(self):
-        return read_cover(self.file, tool_path('mkvmerge'), tool_path('mkvextract'))
+    def disk_cover(self, role='cover'):
+        return read_cover(self.file, tool_path('mkvmerge'), tool_path('mkvextract'), role)
 
-    def load_cover(self):
-        # Lazy loading keeps library scans cheap. Older history entries represent the same disk image.
-        if 'cover' not in self.saved_tags:
+    def load_cover(self, role='cover'):
+        # Older history entries represent the same disk image.
+        if role not in self.saved_tags:
             if file_version(self.file) != self.version:
                 raise ValueError('The file changed on disk. Reopen it before editing artwork.')
-            original = self.disk_cover()
+            original = self.disk_cover() if role == 'cover' else self.disk_cover(role)
             for state in [self.saved_tags, self.metadata['tags'], *self.undo_stack, *self.redo_stack]:
-                state['cover'] = original
+                state[role] = original
 
     def snapshot(self):
         self.saved_tags = copy.deepcopy(self.metadata['tags'])
@@ -468,7 +468,7 @@ class MediaFile():
     def set_tag(self, name, value):
         tags = self.metadata['tags']
         key = name.lower()
-        if value is None and key != 'cover':
+        if value is None and key not in ROLES:
             value = ''
         if key in tags and str(tags[key]) == str(value):
             return False
@@ -524,11 +524,17 @@ class MediaFile():
             tags['year'] = str(QDate.currentDate().toString(Qt.ISODate))
         if size:
             tags['size'] = size
+        # Bracketed scene episode numbers and release details without a resolution.
+        file = re.sub(r'(?i)[ ._-]*\[((?:S\d{1,3}E|\d{1,2}x)\d{1,3})\]', r' \1 ', file)
+        file = re.sub(r'(?i)[ ._-]+(?:WEB[ .-]?DL|WEBRip|Blu[ .-]?Ray|x26[45]|HEVC)'
+                      r'(?:[._-]+\S+)?$', '', file)
         tvshow = re.search(self.tvshow_regex, file)
         if tvshow:
             show = re.sub(r"[\._-]", " ", tvshow.group('show'))
             episode = tvshow.group('episode')
             season = tvshow.group('season') or tvshow.group('alt_season')
+            if re.match(r'(?i)^(?:[ ._-]*e\d+|-(?:s\d+e)?\d{1,3})(?:$|[ ._-])', tvshow.group('episode_title')):
+                metadata['multiple_episodes'] = True
             tags['show'] = " ".join(show.split())
             tags['title'] = re.sub(r"[\._-]", " ", tvshow.group('episode_title'))
             tags['title'] = " ".join(tags['title'].split())
@@ -1043,9 +1049,14 @@ class MediaFileModel(QtCore.QAbstractListModel):
 
     def append(self, mediafile):
         """Add a file at the end. Only the new row is laid out, so adding many files one by one stays quick."""
+        self.extend([mediafile])
+
+    def extend(self, files):
+        if not files:
+            return
         row = len(self.mediafiles)
-        self.beginInsertRows(QModelIndex(), row, row)
-        self.mediafiles.append(mediafile)
+        self.beginInsertRows(QModelIndex(), row, row + len(files) - 1)
+        self.mediafiles.extend(files)
         self.endInsertRows()
 
     def data(self, index, role):
@@ -1081,18 +1092,14 @@ class SearchResults(QDialog):
         self.tmdb = tmdb
         self.tmdb_config = Configuration().info()
         self.search_results = results
-        # The poster is fetched with QtNetwork and shown in a QLabel, so no web engine (QtWebKit) is needed.
-        self.poster_manager = QNetworkAccessManager(self)
         self.poster_reply = None
         self.ReleaseDate.clear() 
         for res in results:
-            if 'name' in res:
-                list_item = QListWidgetItem(res['name'])
-            elif 'original_title' in res:
-                list_item = QListWidgetItem(res['original_title'])
+            name = res.get('name') or res.get('title') or res.get('original_title') or 'Untitled'
+            date = res.get('first_air_date') or res.get('release_date') or '?'
+            list_item = QListWidgetItem(f"{name} ({date[:4]}) · TMDB {res.get('id', '?')}")
             list_item.setData(Qt.UserRole, res)
             self.ResultsList.addItem(list_item)
-        self.ResultsList.itemClicked.connect(self.ResultsListClicked)
         self.ResultsList.currentRowChanged.connect(self.ResultsListCurrentRowChanged)
         self.ResultsList.itemDoubleClicked.connect(self.ResultListPicked)
         # 9 Times out of ten the first result is the one we want, so lets select that automatically
@@ -1113,55 +1120,48 @@ class SearchResults(QDialog):
         return selected
 
     def clearPoster(self):
-        if self.poster_reply is not None:
-            reply, self.poster_reply = self.poster_reply, None
-            reply.abort()
+        self.poster_reply = None
         self.Poster.clear()
 
     def loadPoster(self, url):
         self.clearPoster()
-        request = QNetworkRequest(QUrl(url))
-        request.setAttribute(QNetworkRequest.FollowRedirectsAttribute, True)
-        reply = self.poster_manager.get(request)
-        reply.finished.connect(lambda: self.posterLoaded(reply))
-        self.poster_reply = reply
+        token = self.poster_reply = object()
 
-    def posterLoaded(self, reply):
-        reply.deleteLater()
-        # Ignore a reply for a result that is no longer selected.
-        if reply is not self.poster_reply:
+        def thumbnail(progress_callback):
+            try:
+                source = QUrl(url)
+                if source.isLocalFile():
+                    with open(source.toLocalFile(), 'rb') as stream:
+                        data = stream.read(tmdb_tools.MAX_BYTES + 1)
+                    return token, data if len(data) <= tmdb_tools.MAX_BYTES else None
+                return token, tmdb_tools.download('/' + url.rsplit('/', 1)[-1], size='w185').data
+            except (OSError, ValueError):
+                return token, None
+
+        worker = Worker(thumbnail, progress_callback=None)
+        worker.signals.result.connect(self.posterLoaded)
+        QThreadPool.globalInstance().start(worker)
+
+    @pyqtSlot(object)
+    def posterLoaded(self, result):
+        token, data = result
+        if token is not self.poster_reply:
             return
         self.poster_reply = None
-        if reply.error() != QNetworkReply.NoError:
-            return
         pixmap = QPixmap()
-        if pixmap.loadFromData(reply.readAll()):
+        if data and pixmap.loadFromData(data):
             self.Poster.setPixmap(pixmap.scaled(self.Poster.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
 
     def fillResult(self, result):
         self.clearPoster()
-        if 'overview' in result:
-            self.Summary.setText(result['overview'])
-        if 'release_date' in result:
-            date = result['release_date']
-        else:
-            date = result['first_air_date']
-
-        d = QDate.fromString(date, 'yyyy-MM-dd')
-        self.ReleaseDate.setDate(d)
-        # Movies have a title, TV Shows have a name.
-        if 'title' in result:
-            self.Name.setText(result['title'])
-        else:
-            self.Name.setText(result['name'])
-        if 'poster_path' in result:
-            if result['poster_path'] is not None:
-                poster_url = self.tmdb_config['images']['secure_base_url'] + 'w185' + result['poster_path']
-                self.loadPoster(poster_url)
-
-    def ResultsListClicked(self, item):
-        result = item.data(Qt.UserRole)
-        self.fillResult(result)
+        self.Summary.setText(result.get('overview') or '')
+        date = result.get('release_date') or result.get('first_air_date') or ''
+        self.ReleaseDate.setDate(QDate.fromString(date, 'yyyy-MM-dd'))
+        if not date:
+            self.ReleaseDate.clear()
+        self.Name.setText(result.get('title') or result.get('name') or result.get('original_title') or '')
+        if result.get('poster_path'):
+            self.loadPoster(self.tmdb_config['images']['secure_base_url'] + 'w185' + result['poster_path'])
 
     def ResultsListCurrentRowChanged(self, currentRow):
         selected_item = self.ResultsList.item(currentRow)
@@ -1350,7 +1350,8 @@ def load_media_files(paths, progress_callback, cancelled=never_cancelled, thread
         ('searching', done, paths)           as each path given has been searched
         ('found', total)                     once the files to open are known
         ('examining', path, count, total)    while waiting on each file's tags, in order
-        ('loaded', mediafile, count, total)  as each file is read, so it can be listed right away
+        ('loaded', mediafile, count, total)  first result and small loads
+        ('batch', mediafiles, count, total)  groups of up to 32 subsequent results for large loads
     Checks `cancelled` between paths and files and stops when it returns True.
 
     `urgent` is a queue.Queue of further lists of paths, opened by the user while this load runs. They jump ahead:
@@ -1395,12 +1396,40 @@ def load_media_files(paths, progress_callback, cancelled=never_cancelled, thread
         total += len(files)
         log.info("Opening %d file(s)", len(files))
         progress_callback.emit(('found', total))
-        for file, future in in_order(pool, MediaFile, files, cancelled, threads):
-            serve_urgent()
-            progress_callback.emit(('examining', file, loaded + 1, total))
-            mediafile = future.result()
-            loaded += 1
-            progress_callback.emit(('loaded', mediafile, loaded, total))
+        # Show the first result immediately. Group fast reads, flushing before
+        # blocking on a slow file, serving urgent opens or ending the load.
+        pending = []
+        deadline = 0
+
+        def flush():
+            if pending:
+                progress_callback.emit(('batch', tuple(pending), loaded, total))
+                pending.clear()
+
+        try:
+            for file, future in in_order(pool, MediaFile, files, cancelled, threads):
+                if urgent is not None and not urgent.empty():
+                    flush()
+                    serve_urgent()
+                grouped = total >= 64 and loaded > 0
+                if pending:
+                    remaining = deadline - monotonic()
+                    if remaining <= 0 or not wait([future], timeout=remaining).done:
+                        flush()
+                if not pending:
+                    progress_callback.emit(('examining', file, loaded + 1, total))
+                mediafile = future.result()
+                if not pending:
+                    deadline = monotonic() + 0.05
+                loaded += 1
+                if grouped:
+                    pending.append(mediafile)
+                    if len(pending) >= 32:
+                        flush()
+                else:
+                    progress_callback.emit(('loaded', mediafile, loaded, total))
+        finally:
+            flush()
         serve_urgent()
         if loaded < total:
             log.info("Opening cancelled after %d of %d file(s)", loaded, total)
@@ -2357,6 +2386,9 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             return None
         if len(results) == 1:
             return results[0]
+        tags = file.metadata['tags']
+        term = tags.get('show' if file.is_tvshow() else 'title', '')
+        results = tmdb_tools.rank_results(results, term, file.metadata.get('filename_year'))
         dialog = SearchResults(results, self.tmdb, self, file_name=file.metadata['file_name'], can_skip=can_skip)
         answer = dialog.exec_()
         if answer == QDialog.Accepted:
@@ -2591,7 +2623,17 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             return
         dialog = BulkEdit(self, files)
         if dialog.exec_() == QDialog.Accepted:
-            self.apply_fields(files, dialog.values)
+            selected = set(files)
+            rows = []
+            for row, file in enumerate(self.model.mediafiles):
+                if file in selected and file.apply_edit({**file.metadata['tags'], **dialog.changes_for(file)}):
+                    rows.append(row)
+            if rows:
+                self.model.dataChanged.emit(self.model.index(rows[0], 0), self.model.index(rows[-1], 0))
+                self.update_history_actions()
+                current = self.current_media_file()
+                if current in selected:
+                    self.update_metadata_display(current.metadata)
         dialog.deleteLater()
 
     def edit_custom(self):
@@ -2699,7 +2741,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         dialog = ArtworkDialog(self, file)
         dialog.tmdb_button.clicked.connect(lambda: self.choose_poster(dialog, file))
         if dialog.exec_() == QDialog.Accepted:
-            self.apply_fields([file], {'cover': dialog.cover})
+            self.apply_fields([file], dialog.images)
         dialog.deleteLater()
 
     def metadata_checks(self):
@@ -2797,7 +2839,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
                                 QMessageBox.Ok)
         return ok
 
-    def write_tags_quietly(self, mediafile, restore=None):
+    def write_tags_quietly(self, mediafile, restore=None, *, recovering=False):
         '''Write the tags as write_tags does, without a message box on failure. Returns (ok, mkvpropedit output).'''
         if mediafile.read_error is not None:
             message = f"Original tags could not be read. Reopen the file before saving. {mediafile.read_error}"
@@ -2822,12 +2864,14 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             elif 'title' in mediafile.changed_fields():
                 title = xml_safe(str(mediafile.metadata['tags']['title'])) or None
 
-            change_cover = 'cover' in record if restore is not None else 'cover' in mediafile.changed_fields()
-            artwork_backup = None
-            if change_cover:
-                previous = mediafile.disk_cover()
-                desired = Cover.from_record(record['cover']) if restore is not None else mediafile.metadata['tags']['cover']
-                artwork_backup = {'cover': previous.record() if previous else None}
+            images, originals, artwork_backup = {}, {}, {}
+            changed = record if restore is not None else mediafile.changed_fields()
+            for role in ROLES:
+                if role in changed:
+                    previous = originals[role] = mediafile.disk_cover(role)
+                    images[role] = (Cover.from_record(record[role], role) if restore is not None
+                                    else mediafile.metadata['tags'][role])
+                    artwork_backup[role] = previous.record() if previous else None
             expected = ET.fromstring(xml)
             fd, path = tempfile.mkstemp(suffix='.xml')
             try:
@@ -2838,30 +2882,48 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
                     args.extend(['--edit', 'info'])
                     args.extend(['--delete', 'title'] if title is None else ['--set', f'title={title}'])
                 with tempfile.TemporaryDirectory() as folder:
-                    if change_cover:
-                        args.extend(attachment_args(folder, previous, desired))
-                    store.create(mediafile.version, uid, old_title,
-                                 ET.tostring(mediafile.source_xml, encoding='unicode'), artwork_backup)
+                    for role, desired in images.items():
+                        args.extend(attachment_args(folder, originals[role], desired, role))
+                    if not recovering:
+                        backup = store.create(mediafile.version, uid, old_title,
+                                              ET.tostring(mediafile.source_xml, encoding='unicode'), artwork_backup)
                     if file_version(mediafile.file) != mediafile.version:
                         return False, 'File changed on disk. Reopen it before saving.'
                     ok, output = self.run_mkvpropedit(mediafile, args)
-                if not ok:
-                    return False, output
+                    written = file_version(mediafile.file)
             finally:
                 os.remove(path)
 
-            # A successful exit (including warnings) does not prove the tags were applied.
+            if not ok and written == mediafile.version:
+                return False, output
+            if not written or written[:2] != mediafile.version[:2]:
+                return False, 'File replaced during save. Reopen it before continuing.'
             actual = MediaFile(mediafile.file)
             if actual.read_error:
                 return False, f"Could not verify saved tags: {actual.read_error}"
-            if tag_values(actual.source_xml) != tag_values(expected):
-                return False, "Saved tags differ from the requested tags. Check the file before continuing."
-            if segment_info(tool_path('mkvmerge'), mediafile.file) != (uid, title):
-                return False, 'Could not verify the segment identity or title. Check the file before continuing.'
-            if change_cover and actual.disk_cover() != desired:
-                return False, 'Could not verify the saved artwork. Check the file before continuing.'
-            if actual.version != file_version(mediafile.file):
+            current_uid, current_title = segment_info(tool_path('mkvmerge'), mediafile.file)
+            if current_uid != uid:
+                return False, 'Segment identity changed during save. Reopen the file.'
+            failure = ''
+            if not ok:
+                failure = output or 'mkvpropedit failed.'
+            elif tag_values(actual.source_xml) != tag_values(expected):
+                failure = 'Saved tags differ from the requested tags.'
+            elif current_title != title:
+                failure = 'Could not verify the segment identity or title.'
+            elif any(actual.disk_cover(role) != desired for role, desired in images.items()):
+                failure = 'Could not verify the saved artwork.'
+            if actual.version != written or written != file_version(mediafile.file):
                 return False, "File changed during verification. Reopen it before saving."
+            if failure:
+                # Use the freshly read object so recovery never discards pending edits or undo history.
+                if recovering or not uid or written == mediafile.version or current_title not in (old_title, title):
+                    return False, failure + ' Check the file before continuing.'
+                restored, detail = self.write_tags_quietly(actual, backup, recovering=True)
+                if not restored:
+                    return False, f'{failure} Automatic recovery failed: {detail} Backup: {backup}'
+                mediafile.version = actual.version
+                return False, failure + ' Restored the previous metadata. Edits are still pending.'
         except (OSError, ValueError, ET.LxmlError) as err:
             log.error("Save failed for %s: %s", mediafile.file, err)
             return False, str(err)
@@ -2950,6 +3012,9 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
                 vars(file).update(vars(job))
                 self.media_file_changed(file)
             else:
+                # Only a verified rollback advances a failed job's disk version.
+                if hasattr(job, 'version'):
+                    file.version = job.version
                 failed.append((file, output))
         saved = len(results) - len(failed)
         message = f'Saved {saved} of {len(files)} file(s).'
@@ -3036,10 +3101,9 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             self.statusbar.showMessage(f'Opening {total} file(s)...')
         elif progress[0] == 'examining':
             self.show_examining(progress[1])
-        elif progress[0] == 'loaded':
-            mediafile, count, total = progress[1:]
-            log.debug("Opened file #%d: %s", count, mediafile.file)
-            self.model.append(mediafile)
+        elif progress[0] in ('loaded', 'batch'):
+            items, count, total = progress[1:]
+            self.model.extend(items if progress[0] == 'batch' else [items])
             # The total grows when files opened during the load jump ahead.
             self.load_progress_bar.setRange(0, max(total, count, 1))
             self.load_progress_bar.setValue(count)

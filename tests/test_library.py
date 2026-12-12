@@ -225,3 +225,95 @@ def test_show_only_bulk_edit_round_trip(media_file, mkvextract):
     assert reopened.metadata['tags']['show'] == 'Updated'
     assert reopened.metadata['tags']['genres'] == ['Drama', 'Comedy']
     assert media_file('Renamed.mkv').is_tvshow()
+
+
+def test_bulk_fill_and_merge(win):
+    first, second = win.model.mediafiles[:2]
+    first.set_genres(['Comedy'])
+    first.set_tag('subtitle', 'Existing')
+    dialog = BulkEdit(win, [first, second])
+    dialog.values = bulk_values({'genre': 'comedy|Drama|Drama', 'subtitle': 'New'})
+    dialog.append_genres.setChecked(True)
+    assert dialog.changes_for(first)['genre'] == 'Comedy|Drama'
+    dialog.missing.setChecked(True)
+    assert not dialog.changes_for(first)
+    assert dialog.changes_for(second) == dict(genre='comedy|Drama', genres=['comedy', 'Drama'], subtitle='New')
+
+
+def test_episode_brackets_and_ranges(media_file):
+    file = media_file('Example.Show.[S01E04].Pilot.WEB-DL.x264.mkv')
+    tags = file.metadata['tags']
+    assert (tags['show'], tags['episode'], tags['title']) == ('Example Show', 4, 'Pilot')
+    for suffix in ('E05', '-05', '-E05'):
+        file = media_file('Example.S01E04' + suffix + '.mkv')
+        row, = tagmkv.tmdb_tools.matches([file], [{'episode_number': 4}], {})
+        assert not row[1] and 'Multiple episodes' in row[2]
+
+
+def test_tmdb_ranking_preserves_ties():
+    results = [dict(title='Other', release_date='2022'), dict(title='A Film', release_date='1990'),
+               dict(title='A Film', release_date='2022'), dict(title='A Film', release_date='2022')]
+    ranked = tagmkv.tmdb_tools.rank_results(results, 'A.Film', 2022)
+    assert ranked[0] is results[2] and ranked[1] is results[3]
+    assert ranked[2:] == [results[1], results[0]]
+
+
+@pytest.mark.skipif(not all(shutil.which(tool) for tool in ['ffmpeg', 'mkvmerge', 'mkvextract', 'mkvpropedit']),
+                    reason='requires ffmpeg and MKVToolNix')
+def test_multi_artwork_and_failed_write_recovery(window, tmp_path, monkeypatch):
+    win = window()
+    path = tmp_path / 'film.mkv'
+    subprocess.run(['ffmpeg', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=s=64x64',
+                    '-frames:v', '1', str(path)], check=True)
+    file = tagmkv.MediaFile(str(path))
+    file.load_cover()
+    dialog = artwork.ArtworkDialog(win, file)
+    for index, role in enumerate(artwork.ROLES):
+        dialog.selector.setCurrentIndex(index)
+        dialog.show_cover(make_cover(tmp_path, 'png' if index % 2 else 'jpg'))
+        assert dialog.cover.name.startswith(role + '.')
+    file.apply_edit(dict(file.metadata['tags'], title='Original', **dialog.images))
+    ok, message = win.write_tags_quietly(file)
+    assert ok, message
+    for role, image in dialog.images.items():
+        assert file.disk_cover(role) == image
+    file.apply_edit(dict(file.metadata['tags'], title='Pending', backdrop=None, poster2=None))
+    write = win.run_mkvpropedit
+    calls = []
+
+    def fail_once(media, args):
+        calls.append(args)
+        result = write(media, args)
+        return (False, 'Interrupted') if len(calls) == 1 else result
+
+    monkeypatch.setattr(win, 'run_mkvpropedit', fail_once)
+    warnings = []
+    monkeypatch.setattr(W.QMessageBox, 'warning', lambda parent, title, text: warnings.append(text))
+    assert win.save_files([file]) == 0
+    assert 'Restored' in warnings[0], warnings
+    assert len(calls) == 2 and file.changes and file.metadata['tags']['title'] == 'Pending'
+    assert tagmkv.MediaFile(str(path)).metadata['tags']['title'] == 'Original'
+    for role, image in dialog.images.items():
+        assert file.disk_cover(role) == image
+    assert win.write_tags_quietly(file)[0]
+    assert not file.disk_cover('backdrop') and not file.disk_cover('poster2')
+
+
+def test_recovery_refuses_segment_change(win, media_file, tmp_path, monkeypatch):
+    path = tmp_path / 'movie.mkv'
+    path.write_bytes(b'original')
+    file = media_file(path.name, str(tmp_path))
+    file.set_tag('title', 'Pending')
+    calls = []
+
+    def replace(media, args):
+        calls.append(args)
+        path.write_bytes(b'different segment')
+        return False, 'Interrupted'
+
+    identities = iter(['original', 'other'])
+    monkeypatch.setattr(win, 'run_mkvpropedit', replace)
+    monkeypatch.setattr(tagmkv, 'segment_info', lambda *args: (next(identities), None))
+    ok, message = win.write_tags_quietly(file)
+    assert not ok and 'identity changed' in message
+    assert file.changes and len(calls) == 1 and path.read_bytes() == b'different segment'

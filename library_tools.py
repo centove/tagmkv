@@ -66,11 +66,35 @@ class BulkEdit(W.QDialog):
             form.addRow(check, editor)
             self.inputs[key] = check, editor
         layout.addWidget(W.QLabel('Use YYYY-MM-DD for dates and | between genres. Blank values clear a field.'))
+        self.missing = W.QCheckBox('Fill empty fields only')
+        self.append_genres = W.QCheckBox('Add genres to existing lists (ignore duplicates)')
+        self.inputs['genre'][0].toggled.connect(self.append_genres.setEnabled)
+        self.append_genres.setEnabled(False)
+        layout.addWidget(self.missing)
+        layout.addWidget(self.append_genres)
         buttons = W.QDialogButtonBox(W.QDialogButtonBox.Cancel)
         buttons.addButton('Apply to selection', W.QDialogButtonBox.AcceptRole)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+
+    def changes_for(self, file):
+        tags = file.metadata['tags']
+        values = self.values.copy()
+        if self.missing.isChecked():
+            values = {k: v for k, v in values.items() if tags.get(k) in (None, '', [])}
+            if tags.get('genres') or tags.get('genre'):
+                values.pop('genre', None)
+                values.pop('genres', None)
+        if 'genres' in values and self.append_genres.isChecked():
+            genres = list(tags.get('genres') or [])
+            seen = {g.casefold() for g in genres}
+            for genre in values['genres']:
+                if genre.casefold() not in seen:
+                    genres.append(genre)
+                    seen.add(genre.casefold())
+            values.update(genres=genres, genre='|'.join(genres))
+        return values
 
     def accept(self):
         fields = {}
@@ -86,6 +110,9 @@ class BulkEdit(W.QDialog):
             W.QMessageBox.warning(self, 'Check fields', str(err))
             return
         clear = [self.inputs[key][0].text() for key in fields if self.values[key] == '']
+        if clear and (self.missing.isChecked() or ('genre' in fields and not fields['genre'] and self.append_genres.isChecked())):
+            W.QMessageBox.warning(self, 'Check fields', 'Enter values for the selected fields or uncheck them.')
+            return
         if clear and W.QMessageBox.question(self, 'Clear fields', 'Clear these fields on all selected files?\n'
                                             + ', '.join(clear), W.QMessageBox.Yes | W.QMessageBox.Cancel,
                                             W.QMessageBox.Cancel) != W.QMessageBox.Yes:

@@ -40,19 +40,27 @@ def debian(folder, bundle):
     for item in [package, *package.rglob('*')]:
         if not item.is_symlink():
             item.chmod(0o755 if item.is_dir() or item.stat().st_mode & 0o111 else 0o644)
-    run('dpkg-deb', '--root-owner-group', '-Zgzip', '--build', package, OUTPUT / f'tagmkv_{VERSION}_{arch}.deb')
+    archive = OUTPUT / f'tagmkv_{VERSION}_{arch}.deb'
+    run('dpkg-deb', '--root-owner-group', '-Zgzip', '--build', package, archive)
+    run('dpkg-deb', '--extract', archive, folder / 'installed')
+    check(folder / 'installed/opt/tagmkv/tagmkv')
+
+
+def check(executable):
+    run(executable, '--check-install', env=dict(os.environ, QT_QPA_PLATFORM='offscreen'), timeout=60)
 
 
 def build(folder):
     resources = [f'--add-data={ROOT}/{asset}' for asset in ('ui:ui', 'matroskatags.dtd:.', 'LICENSE:.')]
     run(sys.executable, '-m', 'PyInstaller', '--windowed', '--onedir', '--name=tagmkv',
         '--distpath', folder / 'dist', '--workpath', folder / 'work', '--specpath', folder,
-        '--log-level=WARN', *resources, str(ROOT / 'tagmkv.py'))
+        # Supported PyQt5 wheels provide PyQt5.sip instead of legacy top-level sip.
+        '--exclude-module=sip', '--hidden-import=PyQt5.sip', '--log-level=WARN', *resources, str(ROOT / 'tagmkv.py'))
     bundle = folder / 'dist/tagmkv'
     executable = bundle / ('tagmkv.exe' if sys.platform == 'win32' else 'tagmkv')
     if sys.platform == 'darwin':
         executable = bundle.with_suffix('.app') / 'Contents/MacOS/tagmkv'
-    run(executable, '--check-install', env=dict(os.environ, QT_QPA_PLATFORM='offscreen'), timeout=60)
+    check(executable)
     OUTPUT.mkdir(exist_ok=True)
     if sys.platform == 'linux':
         debian(folder, bundle)
@@ -63,9 +71,22 @@ def build(folder):
         (mount / 'Applications').symlink_to('/Applications')
         run('hdiutil', 'create', '-volname', 'tagmkv', '-srcfolder', mount, '-format', 'UDZO',
             OUTPUT / f'tagmkv-{VERSION}.dmg')
+        mounted = folder / 'mounted'
+        run('hdiutil', 'attach', OUTPUT / f'tagmkv-{VERSION}.dmg', '-readonly', '-nobrowse', '-mountpoint', mounted)
+        try:
+            check(mounted / 'tagmkv.app/Contents/MacOS/tagmkv')
+        finally:
+            run('hdiutil', 'detach', mounted)
     elif sys.platform == 'win32':
         compiler = shutil.which('iscc') or r'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
         run(compiler, f'/DBundle={bundle}', f'/DVersion={VERSION}', f'/O{OUTPUT}', ROOT / 'packaging/windows.iss')
+
+        if os.environ.get('GITHUB_ACTIONS') != 'true':
+            return
+        installed = folder / 'installed'
+        run(OUTPUT / f'tagmkv-{VERSION}-setup.exe', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART',
+            '/NOICONS', f'/DIR={installed}', timeout=180)
+        check(installed / 'tagmkv.exe')
 
 
 if __name__ == '__main__':
