@@ -84,7 +84,7 @@ def display(value):
 
 
 class ImportReview(W.QDialog):
-    def __init__(self, parent, file, proposed, can_skip, source='TMDB'):
+    def __init__(self, parent, file, proposed, can_skip, source='TMDB', compare=False):
         super().__init__(parent)
         self.setWindowTitle(f'Review {source} changes')
         self.resize(860, 520)
@@ -96,15 +96,19 @@ class ImportReview(W.QDialog):
         label.setTextFormat(Qt.PlainText)
         label.setText(file.metadata['file_name'] + '\nChoose fields to import. Pending edits and empty replacements start unchecked.')
         layout.addWidget(label)
-        table = W.QTableWidget(0, 3)
+        if compare:
+            self.setWindowTitle('Compare with TMDB')
+            label.setText(file.metadata['file_name'] + '\nSelect the differences to apply. No changes are selected by default.')
+        table = W.QTableWidget(0, 4)
         self.table = table
-        table.setHorizontalHeaderLabels(['Import', 'Current value', f'{source} value'])
+        table.setHorizontalHeaderLabels(['Import', 'Current value', f'{source} value', 'Status'])
         table.verticalHeader().hide()
         table.setEditTriggers(W.QAbstractItemView.NoEditTriggers)
         header = table.horizontalHeader()
         header.setSectionResizeMode(0, W.QHeaderView.ResizeToContents)
         for column in (1, 2):
             header.setSectionResizeMode(column, W.QHeaderView.Stretch)
+        header.setSectionResizeMode(3, W.QHeaderView.ResizeToContents)
         changed = file.changed_fields()
         fields = FIELDS.copy()
         if source != 'TMDB':
@@ -117,7 +121,21 @@ class ImportReview(W.QDialog):
             table.insertRow(row)
             item = W.QTableWidgetItem(name)
             nonempty = bool(proposed.get(key)) or (key in ('season', 'episode') and proposed.get(key) == 0)
-            item.setCheckState(Qt.Checked if nonempty and changed.isdisjoint(keys) else Qt.Unchecked)
+            pending = not changed.isdisjoint(keys)
+            if pending:
+                status = 'Pending edit'
+            elif not nonempty:
+                status = 'Local only'
+            elif not self.current.get(key) and self.current.get(key) != 0:
+                status = 'Missing'
+            else:
+                status = 'Different'
+            flag = W.QTableWidgetItem(status)
+            font = flag.font()
+            font.setBold(status in ('Pending edit', 'Missing'))
+            flag.setFont(font)
+            table.setItem(row, 3, flag)
+            item.setCheckState(Qt.Checked if not compare and nonempty and not pending else Qt.Unchecked)
             table.setItem(row, 0, item)
             self.rows.append((item, keys))
             for col, tags in enumerate((self.current, proposed), 1):
@@ -137,6 +155,14 @@ class ImportReview(W.QDialog):
         buttons.rejected.connect(self.reject)
         if can_skip:
             buttons.addButton('Skip file', W.QDialogButtonBox.ActionRole).clicked.connect(lambda: self.done(2))
+        if compare:
+            missing = buttons.addButton('Select missing only', W.QDialogButtonBox.ActionRole)
+
+            def select_missing():
+                for i, (item, _) in enumerate(self.rows):
+                    item.setCheckState(Qt.Checked if table.item(i, 3).text() == 'Missing' else Qt.Unchecked)
+
+            missing.clicked.connect(select_missing)
         buttons.addButton('Import selected', W.QDialogButtonBox.AcceptRole).clicked.connect(self.accept)
         layout.addWidget(buttons)
 

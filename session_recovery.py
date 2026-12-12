@@ -9,6 +9,7 @@ import uuid
 from PyQt5 import QtCore, QtWidgets as W
 
 import exchange
+import container_tools
 from artwork import Cover, ROLES
 
 
@@ -48,6 +49,14 @@ def restore(record, factory, version, crew_names):
             if value is not None:
                 # A freshly staged attachment has no on-disk UID yet.
                 value = Cover.from_record(value, key, draft=True)
+        elif key in container_tools.FIELDS:
+            file.load_container(key)
+            if key == 'tracks':
+                container_tools.track_args(file.saved_tags[key], value)
+            elif isinstance(value, str):
+                container_tools.parse_chapters(value)
+            else:
+                raise ValueError('Invalid chapter draft.')
         elif key in exchange.STRUCTURED:
             exchange.proposed_tags(file, {key: value}, crew_names)
         elif key == 'translations':
