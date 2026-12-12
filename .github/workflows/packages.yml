@@ -1,5 +1,7 @@
 name: Build desktop packages
 on:
+  push:
+    tags: ['v*.*.*']
   pull_request:
     paths: ['packaging/**', '.github/workflows/packages.yml', 'requirements.txt']
   workflow_dispatch:
@@ -31,11 +33,42 @@ jobs:
             choco install innosetup --yes
           }
       - run: python -m pip install -r requirements.txt pyinstaller==6.22.3
-      - run: python packaging/build.py
+      - name: Build and verify native installer
+        shell: bash
         env:
           TAGMKV_VERSION: ${{ inputs.version || '0.0.0' }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            export TAGMKV_VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          python packaging/build.py
       - uses: actions/upload-artifact@v4
         with:
           name: tagmkv-${{ matrix.os }}
           path: dist/*
           if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: tagmkv-*
+          path: installers
+          merge-multiple: true
+      - name: Verify installers and publish the tagged release
+        working-directory: installers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          files=("tagmkv_${version}_amd64.deb" "tagmkv-${version}-setup.exe" "tagmkv-${version}.dmg")
+          sha256sum "${files[@]}" > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --generate-notes --title "tagmkv $version" "${files[@]}" SHA256SUMS

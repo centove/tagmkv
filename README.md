@@ -39,6 +39,9 @@ Edit > Preferences, or edit the file while tagmkv is not running. A blank value 
     [tmdb]
     api_key=...                 ; overridden by the TMDB_API_KEY environment variable
 
+    [backups]
+    keep=10
+
     [logging]
     level=INFO                  ; DEBUG, INFO, WARNING, ERROR or CRITICAL
 
@@ -97,7 +100,31 @@ Import matches the current file type. Switch to TV Show before importing episode
 Custom tags merge by name, while selected credit and genre lists replace their corresponding lists.
 XML import reads supported fields only. These formats exclude artwork and are not backups.
 
+## Reviewing and reusing edits
+
+**View > Pending Changes** (Ctrl+Shift+D) compares each edited field across all open files
+with its value when opened or last saved. Select a cell to read the full value. Artwork
+entries include the filename, byte count and a short SHA-256 fingerprint.
+
+Select destination files, then choose **Edit > Copy Metadata and Templates**. Choose any open
+file as the source and check the nonempty fields to copy. You can also save checked values as
+a named template in `tagmkv.ini`, reuse a template after restarting, or delete it.
+By default, fields with pending edits are protected. Unreadable files are skipped.
+Custom tags merge by name. Lists of genres and credits replace the destination lists.
+TV-only fields require TV destinations. Templates exclude artwork and translations.
+Apply stages one undoable change per affected file. Save writes those changes to disk.
+
+**Edit > Translations** edits movie and episode titles and descriptions in multiple languages.
+Choose a language, edit one or both fields and switch languages to continue. Clear a value
+to remove that translation. OK stages the edits together. Primary fields stay in the main
+editor. Repeated or nested language tags are protected. New translations carry both
+ISO 639-2/B and IETF codes and are marked non-default.
+
 ## Working with a library
+**View > Series Overview** groups open episodes by show name and season, including specials.
+It lists duplicate paths and gaps from episode 1 through the highest open episode in each
+season. It cannot infer missing finales, entirely absent seasons or episodes outside that range.
+
 **View > Metadata Checks** lists all open files and includes pending edits. It flags missing fields,
 invalid release dates, duplicate episodes, unreadable tags and movie/TV identifier mismatches.
 Double-click a row to visit the file, or filter by a finding and click **Select listed files**
@@ -162,7 +189,10 @@ Saves run on a worker thread. The progress window blocks further edits during th
 
 Before each write, tagmkv automatically backs up the global tags and segment title. It uses
 `mkvmerge -J` to read the segment identity and title. If the backup fails, the write is blocked.
-The ten most recent backups per file are kept locally under `backups/` beside `tagmkv.ini`.
+**Edit > Preferences > Backups to keep per file** sets the retention count under
+`[backups]` as `keep` in `tagmkv.ini`. The default is 10 per file. At least one is required
+for recovery. Invalid values fall back to 10. Each new backup prunes older records for that
+file under `backups/` beside `tagmkv.ini`. Changing the setting alone deletes nothing.
 The JSON records contain the file path and metadata. When artwork changes, the backup also records
 the previous image or its absence for each changed slot. Restoring a metadata-only backup leaves existing artwork alone.
 Backups do not contain video or audio.
@@ -172,6 +202,17 @@ and confirm. This writes directly to disk and backs up the current metadata firs
 also undo a restore. The file must be at its original path with the same file and segment identity.
 Resolve unsaved edits first. After a failed verification, copy any pending edits you need and reopen
 the file before restoring. A restore requires a readable MKV.
+
+## Recovering interrupted sessions
+tagmkv writes pending edits, including changed artwork, to local JSON drafts in `sessions/`
+beside `tagmkv.ini`. Updates are grouped over 750 ms, so the most recent keystrokes may be lost
+in a crash. Save, revert or discard edits to clear their drafts. File paths and metadata are
+stored unencrypted. Drafts are separate from the backup retention setting.
+
+After an unexpected exit, the next launch offers to recover each draft. **Yes** stages edits
+for review without writing to the MKV. **Discard** deletes that draft. **Cancel** keeps it for
+later. An active instance's drafts are skipped. If a file is missing or has changed on disk,
+the app retains the draft and refuses to apply it. Recovery restores values in one undo step.
 
 ## Protecting edits
 File > Revert Changes restores the selected files to their last verified save or their state when opened.
@@ -213,7 +254,11 @@ MKVToolNix on a temporary MKV and skips if either is unavailable. CI installs bo
 The **Build desktop packages** workflow runs on pull requests changing packaging, its workflow
 or runtime requirements. For manual runs in GitHub Actions, provide a numeric version
 such as `1.2.3`. It builds an unsigned Debian package, Windows setup executable and macOS disk image
-on native runners, then uploads workflow artifacts. It does not publish a release. Download only
+on native runners, then uploads workflow artifacts. Pull requests and manual runs stop there.
+Pushing a new three-part version tag such as `v1.2.3` triggers the native builds using that version.
+After all three installers pass verification, the workflow creates a GitHub release with generated
+notes, all three installers and `SHA256SUMS`. Download all four assets into one directory and
+run `sha256sum --check SHA256SUMS` to verify the downloads. Download only
 builds you trust. The Linux package depends on MKVToolNix. On Windows and macOS install MKVToolNix
 separately and configure tool paths in Preferences if necessary.
 

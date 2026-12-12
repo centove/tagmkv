@@ -52,17 +52,18 @@ class Cover:
                     description=self.description, uid=self.uid)
 
     @classmethod
-    def from_record(cls, record, role='cover'):
+    def from_record(cls, record, role='cover', *, draft=False):
         if record is None:
             return None
         if (not isinstance(record, dict) or not isinstance(record.get('name'), str)
                 or not matches_role(record['name'], role) or not isinstance(record.get('data'), str)
                 or not isinstance(record.get('description'), str)
-                or type(record.get('uid')) is not int or not 0 < record['uid'] < 2**64):
+                or not ((draft and record.get('uid') is None)
+                        or (type(record.get('uid')) is int and 0 < record['uid'] < 2**64))):
             raise ValueError('Invalid cover backup.')
         data = base64.b64decode(record['data'], validate=True)
         image_format(data)
-        return cls(record['name'], data, record['description'], record['uid'])
+        return cls(record['name'], data, record['description'], record.get('uid'))
 
 
 def read_cover(filename, merge, extract, role='cover'):

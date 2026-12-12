@@ -26,7 +26,8 @@ def segment_info(command, filename):
 
 
 class Backups:
-    def __init__(self, settings_path, filename):
+    def __init__(self, settings_path, filename, keep=10):
+        self.keep = keep if isinstance(keep, int) and keep > 0 else 10
         self.filename = os.path.realpath(filename)
         key = hashlib.sha256(os.fsencode(self.filename)).hexdigest()
         self.directory = Path(settings_path).parent / 'backups' / key
@@ -55,7 +56,7 @@ class Backups:
             os.replace(temp, path)
         finally:
             temp.unlink(missing_ok=True)
-        for old in self.entries()[10:]:
+        for old in self.entries()[self.keep:]:
             try:
                 old.unlink()
             except OSError as err:
