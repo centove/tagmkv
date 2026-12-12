@@ -123,6 +123,7 @@ def settings_answer(monkeypatch):
 def test_defaults_when_nothing_is_saved():
     assert tagmkv.get_setting('tools/mkvextract') == 'mkvextract'
     assert tagmkv.get_setting('tools/mkvpropedit') == 'mkvpropedit'
+    assert tagmkv.get_setting('tools/mkvmerge') == 'mkvmerge'
     assert tagmkv.get_setting('paths/last_open_dir') == ''
 
 
@@ -146,7 +147,7 @@ def test_hand_edited_blank_value_uses_the_default(ini):
 
 def test_unknown_setting_is_refused():
     with pytest.raises(KeyError):
-        tagmkv.set_setting('tools/mkvmerge', 'mkvmerge')
+        tagmkv.set_setting('tools/unknown', 'unknown')
 
 
 def test_defaults_are_written_so_the_file_shows_them(ini):
@@ -196,6 +197,8 @@ def test_mkvpropedit_path_is_used(window, mkvextract, monkeypatch):
         return mkvextract(cmd, **kwargs)
 
     monkeypatch.setattr(tagmkv.subprocess, 'run', run)
+    titles = iter([None, 'Blade Runner Final Cut'])
+    monkeypatch.setattr(tagmkv, 'segment_info', lambda *args: ('test-uid', next(titles)))
     tagmkv.set_setting('tools/mkvpropedit', '/opt/mkvtoolnix/mkvpropedit')
     mediafile = tagmkv.MediaFile('/media/videos/Blade Runner (1982).mkv')
     mediafile.set_tag('TITLE', 'Blade Runner Final Cut')

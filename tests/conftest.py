@@ -59,6 +59,10 @@ def mkvextract(monkeypatch):
             with open(out, 'wb') as f:
                 f.write(data)
 
+    # Model a stable file and segment in tests that replace the MKVToolNix programs.
+    real_version = tagmkv.file_version
+    monkeypatch.setattr(tagmkv, 'file_version', lambda path: real_version(path) or (1, 2, 3, 4, 5))
+    monkeypatch.setattr(tagmkv, 'segment_info', lambda tool, path: ('test-uid', None))
     stub = Stub()
     stub.calls = []
     monkeypatch.setattr(tagmkv.subprocess, 'run', stub)

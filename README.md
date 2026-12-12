@@ -2,7 +2,7 @@
 Tag a MKV file with global metadata
 # Requirements
 - python3
-- [mkvtoolnix](https://mkvtoolnix.download/) (`mkvextract` and `mkvpropedit` must be on your PATH)
+- [mkvtoolnix](https://mkvtoolnix.download/) (`mkvextract`, `mkvpropedit` and `mkvmerge` on your PATH or set in Preferences)
 - The Python packages listed in [requirements.txt](requirements.txt) (PyQt5, tmdbv3api, lxml)
 
 ## Install
@@ -31,6 +31,7 @@ Edit > Preferences, or edit the file while tagmkv is not running. A blank value 
     [tools]
     mkvextract=mkvextract      ; a name looked up on PATH, or the full path to the program
     mkvpropedit=mkvpropedit
+    mkvmerge=mkvmerge
 
     [paths]
     last_open_dir=/media/videos ; where the Open dialogs start, remembered automatically
@@ -77,6 +78,32 @@ Previous and Next beside Lookup (Alt+Left and Alt+Right, also in the View menu) 
 selected files, or through the whole list when one file or none is selected. Edits are kept in each file as you
 make them, so moving to another file loses nothing; they are written when the file is saved.
 
+## Reviewing TMDB results
+After you choose a match, compare the current and proposed values side by side. Select a cell to read
+its full contents. Check the fields you want and choose **Import selected**. Fields with pending manual
+edits and empty replacements start unchecked. Other changed fields start checked. In a batch, **Skip file**
+moves on and **Cancel** stops the lookup. Nothing is written to disk until you save.
+
+## Edit history
+Use **Edit > Undo** (Ctrl+Z) and **Edit > Redo** (Ctrl+Shift+Z or Ctrl+Y) on the current file.
+Each open file keeps up to 100 edits. A TMDB import counts as one edit. Saving keeps that history,
+so undoing a saved edit creates a pending change. Close or restore a file to clear its history.
+
+## Saving and restoring backups
+Saves run on a worker thread. The progress window blocks further edits during the batch.
+**Stop after current file** lets the current write and verification finish. Remaining files stay unsaved.
+
+Before each write, tagmkv automatically backs up the global tags and segment title. It uses
+`mkvmerge -J` to read the segment identity and title. If the backup fails, the write is blocked.
+The ten most recent backups per file are kept locally under `backups/` beside `tagmkv.ini`.
+The JSON records contain the file path and metadata. They do not contain the video or audio.
+
+To roll back, select the file, choose **File > Restore Metadata Backup**, pick a UTC timestamp
+and confirm. This writes directly to disk and backs up the current metadata first, so you can
+also undo a restore. The file must be at its original path with the same file and segment identity.
+Resolve unsaved edits first. After a failed verification, copy any pending edits you need and reopen
+the file before restoring. A restore requires a readable MKV.
+
 ## Protecting edits
 File > Revert Changes restores the selected files to their last verified save or their state when opened.
 Closing files or quitting with unsaved changes offers Save, Discard and Cancel. If a save fails, the files
@@ -86,7 +113,7 @@ Ordinary edits preserve untouched global tags and their targets. A media type ch
 Only a title edit changes the segment title. If a file has changed on disk since opening or saving,
 tagmkv stops before writing. Copy any pending edits you need before reopening the file.
 
-After writing, tagmkv extracts the global tags again and checks them against the requested XML.
+After writing, tagmkv checks the global tags, segment identity and title against the requested values.
 MKVToolNix warnings are logged. Failed verification leaves edits pending because the file may already
 have been modified. Inspect the file before continuing. Revert Changes only affects in-memory edits.
 

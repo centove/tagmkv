@@ -5,6 +5,7 @@
 from __future__ import print_function, unicode_literals
 
 import sys, os
+import io
 import json
 import pickle
 import re
@@ -24,12 +25,15 @@ import lxml.etree as ET
 from PyQt5 import QtCore, QtGui, QtWidgets, uic
 from PyQt5.uic import loadUi
 from PyQt5.QtWidgets import QApplication, QFileDialog, QListWidgetItem, QMessageBox, QDialog
-from PyQt5.QtGui import QColor, QStandardItemModel, QStandardItem, QPixmap
+from PyQt5.QtGui import QKeySequence, QColor, QStandardItemModel, QStandardItem, QPixmap
 from PyQt5.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply
 from PyQt5.QtCore import ( Qt, QDate, QUrl, QModelIndex, QItemSelectionModel, QObject, pyqtSignal, QRunnable,
                          pyqtSlot, QThreadPool, QSettings, QTimer)
 from tmdbv3api import *
 from tmdbv3api.exceptions import TMDbException
+
+from editing_dialogs import ImportReview, SaveBatch, SaveProgress
+from metadata_backup import Backups, segment_info
 
 # Where tagmkv.py lives, so the UI files and genre caches are found wherever it is run or imported from.
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -392,6 +396,8 @@ class MediaFile():
         except OSError as err:
             self.read_error = str(err)
             log.warning("Could not read tags from %s: %s", self.file, err)
+        self.undo_stack = deque(maxlen=100)
+        self.redo_stack = deque(maxlen=100)
         self.snapshot()
 
     def snapshot(self):
@@ -399,8 +405,26 @@ class MediaFile():
         self.changes = False
 
     def revert(self):
-        self.metadata['tags'] = copy.deepcopy(self.saved_tags)
-        self.changes = False
+        self.apply_edit(copy.deepcopy(self.saved_tags))
+
+    def apply_edit(self, tags):
+        # Edits replace lists rather than mutating them, so text edits can share cast/crew data.
+        if tags == self.metadata['tags']:
+            return False
+        self.undo_stack.append(self.metadata['tags'])
+        self.redo_stack.clear()
+        self.metadata['tags'] = tags
+        self.changes = bool(self.changed_fields())
+        return True
+
+    def move_history(self, redo=False):
+        source, dest = (self.redo_stack, self.undo_stack) if redo else (self.undo_stack, self.redo_stack)
+        if not source:
+            return False
+        dest.append(self.metadata['tags'])
+        self.metadata['tags'] = source.pop()
+        self.changes = bool(self.changed_fields())
+        return True
 
     def changed_fields(self):
         tags = self.metadata['tags']
@@ -429,13 +453,10 @@ class MediaFile():
             value = ''
         if key in tags and str(tags[key]) == str(value):
             return False
-        tags[key] = value
-        self.changes = bool(self.changed_fields())
-        return True
+        return self.apply_edit({**tags, key: value})
 
     def set_genres(self, genres):
-        self.metadata['tags']['genres'] = list(genres)
-        return self.set_tag('GENRE', '|'.join(genres))
+        return self.apply_edit(dict(self.metadata['tags'], genres=list(genres), genre='|'.join(genres)))
 
     def is_tvshow(self):
         try:
@@ -1086,6 +1107,7 @@ SETTINGS_DEFAULTS = {
     # mkvtoolnix programs: a bare name is looked up on PATH, or give the full path to the program.
     'tools/mkvextract': 'mkvextract',
     'tools/mkvpropedit': 'mkvpropedit',
+    'tools/mkvmerge': 'mkvmerge',
     # The folder the Open dialog starts in, remembered from the last time files were opened.
     'paths/last_open_dir': '',
     # How much goes to the console and the log window: DEBUG, INFO, WARNING, ERROR or CRITICAL.
@@ -1302,7 +1324,7 @@ def load_media_files(paths, progress_callback, cancelled=never_cancelled, thread
 
 
 def tool_path(tool):
-    """The command to run for an mkvtoolnix program ('mkvextract' or 'mkvpropedit'), as set in the settings."""
+    """The command to run for an mkvtoolnix program, as set in the settings."""
     return get_setting(f'tools/{tool}')
 
 
@@ -1374,7 +1396,7 @@ class SettingsDialog(QDialog):
     Edit the settings in tagmkv.ini: where the mkvtoolnix programs are, and the TMDB API key. Each program shows
     whether it can be found, so a wrong path is caught here rather than on the next open or save.
     """
-    TOOLS = ('mkvextract', 'mkvpropedit')
+    TOOLS = ('mkvextract', 'mkvpropedit', 'mkvmerge')
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1543,6 +1565,13 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.media_file_view.selectionModel().currentChanged.connect(self.media_file_view_row_changed)
         self.media_file_genre_list.itemClicked.connect(self.media_file_genre_list_item_clicked)
         self.media_file_media_types.activated.connect(self.media_file_media_types_activated)
+        # Keep keyboard undo in sync with the file history even inside native text editors.
+        for editor in (self.media_file_title, self.media_file_description, self.media_file_tvshow,
+                       self.media_file_tvshow_summary, self.media_file_genre_tag, self.media_file_tvshow_season,
+                       self.media_file_tvshow_episode, self.media_file_release_date):
+            editor.installEventFilter(self)
+            for child in editor.findChildren(QtWidgets.QLineEdit):
+                child.installEventFilter(self)
         # Manual edits
         self.media_file_title.textEdited.connect(lambda text: self.media_file_edit_tag('TITLE', text))
         self.media_file_description.textChanged.connect(
@@ -1622,11 +1651,23 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.actionRevert = QtWidgets.QAction("Revert Changes…", self)
         self.menuFile.insertAction(self.actionCloseFile, self.actionRevert)
         self.actionRevert.triggered.connect(self.revert_files)
+        self.actionRestore = QtWidgets.QAction('Restore Metadata Backup…', self)
+        self.menuFile.insertAction(self.actionCloseFile, self.actionRestore)
+        self.actionRestore.triggered.connect(self.restore_backup)
         self.actionSetApiKey = QtWidgets.QAction('Set TMDB API &Key...', self)
         self.actionSetApiKey.triggered.connect(lambda: self.prompt_api_key())
         self.menuFile.insertAction(self.actionQuit, self.actionSetApiKey)
         self.menuFile.insertSeparator(self.actionQuit)
         self.menuEdit = self.add_menu('&Edit')
+        self.actionUndo = self.menuEdit.addAction('Undo')
+        self.actionRedo = self.menuEdit.addAction('Redo')
+        self.actionUndo.setShortcut('Ctrl+Z')
+        self.actionRedo.setShortcuts(['Ctrl+Shift+Z', 'Ctrl+Y'])
+        self.actionUndo.triggered.connect(lambda: self.move_history(False))
+        self.actionRedo.triggered.connect(lambda: self.move_history(True))
+        self.actionUndo.setEnabled(False)
+        self.actionRedo.setEnabled(False)
+        self.menuEdit.addSeparator()
         self.actionPreferences = QtWidgets.QAction('&Preferences...', self)
         self.actionPreferences.setMenuRole(QtWidgets.QAction.PreferencesRole)
         self.actionPreferences.setShortcut('Ctrl+,')
@@ -2159,7 +2200,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         tags['date_released'] = episode_details['air_date']
         tags['cast'] = self.media_file_fill_cast_tags(file, episode_details['credits']['cast'])
         tags['crew'] = self.media_file_fill_crew_tags(file, episode_details['credits']['crew'])
-        self.media_file_filled(file, tags)
+        return tags
 
     def media_file_fill_movie_tags(self, file, movie):
         tags = file.metadata['tags'].copy()
@@ -2175,12 +2216,11 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         tags['date_released'] = movie['release_date']
         tags['cast'] = self.media_file_fill_cast_tags(file, movie['credits']['cast'])
         tags['crew'] = self.media_file_fill_crew_tags(file, movie['credits']['crew'])
-        self.media_file_filled(file, tags)
+        return tags
 
     def media_file_filled(self, file, tags):
         """A lookup filled in `file`'s tags: mark it changed, and show them if it is the file on screen."""
-        file.metadata['tags'] = tags
-        file.changes = bool(file.changed_fields())
+        file.apply_edit(tags)
         if file in self.model.mediafiles:
             self.media_file_changed(file)
         if file is self.current_media_file():
@@ -2234,7 +2274,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
                 return 'not_found'
             if choice in ('skip', 'cancel'):
                 return choice
-            self.media_file_fill_show_tags(file, tv.details(choice['id']))
+            proposed = self.media_file_fill_show_tags(file, tv.details(choice['id']))
         elif media_type == 9:
             term = (tags.get('title') or '').strip()
             if not term:
@@ -2251,11 +2291,24 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
                 return 'not_found'
             if choice in ('skip', 'cancel'):
                 return choice
-            self.media_file_fill_movie_tags(file, Movie().details(choice['id'], append_to_response='credits'))
+            proposed = self.media_file_fill_movie_tags(file, Movie().details(choice['id'], append_to_response='credits'))
         else:
             log.warning("No metadata lookup for %s (%s)", file.metadata['file_name'],
                         MediaFile.media_types.get(media_type, media_type))
             return 'unsupported'
+        review = ImportReview(self, file, proposed, can_skip)
+        if not review.rows:
+            review.deleteLater()
+            self.lookup_note = 'Metadata already matches TMDB.'
+            return 'skip'
+        response = review.exec_()
+        review.deleteLater()
+        if response != QDialog.Accepted:
+            return 'skip' if response == 2 else 'cancel'
+        selected = review.selected_tags()
+        if selected == tags:
+            return 'skip'
+        self.media_file_filled(file, selected)
         return 'filled'
 
     def is_looking_up(self):
@@ -2354,7 +2407,29 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 #
 # Signals
 #
+    def eventFilter(self, obj, event):
+        if event.type() == QtCore.QEvent.KeyPress:
+            if event.matches(QKeySequence.Undo):
+                self.move_history(False)
+                return True
+            if event.matches(QKeySequence.Redo):
+                self.move_history(True)
+                return True
+        return super().eventFilter(obj, event)
+
+    def update_history_actions(self):
+        file = self.current_media_file()
+        self.actionUndo.setEnabled(bool(file and file.undo_stack))
+        self.actionRedo.setEnabled(bool(file and file.redo_stack))
+
+    def move_history(self, redo):
+        file = self.current_media_file()
+        if file and file.move_history(redo):
+            self.media_file_changed(file)
+            self.update_metadata_display(file.metadata)
+
     def media_file_view_row_changed(self, current, previous=None):
+        self.update_history_actions()
         file = self.current_media_file()
         if file is None:
             self.clear_metadata_display()
@@ -2380,6 +2455,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
     # Redraw a file's entry in the list so it shows as changed.
     def media_file_changed(self, file):
+        self.update_history_actions()
         row = self.model.mediafiles.index(file)
         index = self.model.index(row, 0)
         self.model.dataChanged.emit(index, index)
@@ -2443,7 +2519,6 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         if result.returncode == 1:
             warning = (result.stdout + result.stderr).replace('#GUI#', '').strip()
             log.warning("mkvpropedit warning for %s: %s", mediafile.file, warning)
-            self.statusbar.showMessage(f"MKVToolNix warning: {warning}", 10000)
             return True, warning
         if result.returncode != 0:
             # --gui-mode prefixes messages with '#GUI#', drop it for display.
@@ -2462,7 +2537,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
                                 QMessageBox.Ok)
         return ok
 
-    def write_tags_quietly(self, mediafile):
+    def write_tags_quietly(self, mediafile, restore=None):
         '''Write the tags as write_tags does, without a message box on failure. Returns (ok, mkvpropedit output).'''
         if mediafile.read_error is not None:
             message = f"Original tags could not be read. Reopen the file before saving. {mediafile.read_error}"
@@ -2470,15 +2545,33 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             return False, message
         log.info("Saving tags to %s", mediafile.file)
         try:
-            xml = mediafile.GenerateXML(for_save=True)
+            xml = mediafile.GenerateXML(for_save=True) if restore is None else None
+            if mediafile.version is None or file_version(mediafile.file) != mediafile.version:
+                return False, 'File changed on disk. Reopen it before saving.'
+            store = Backups(app_settings().fileName(), mediafile.file)
+            uid, old_title = segment_info(tool_path('mkvmerge'), mediafile.file)
+            title = old_title
+            if restore is not None:
+                content, title = store.read(restore, mediafile.version, uid)
+                root = parse_tag_xml(io.BytesIO(content.encode('utf8')))
+                if root.tag != 'Tags' or root.xpath('Tag/Targets/*[contains(local-name(), "UID")]'):
+                    raise ValueError('Expected a global tag backup.')
+                validate_tag_xml(root)
+                xml = ET.tostring(root, encoding='utf8')
+            elif 'title' in mediafile.changed_fields():
+                title = xml_safe(str(mediafile.metadata['tags']['title'])) or None
+
+            expected = ET.fromstring(xml)
             fd, path = tempfile.mkstemp(suffix='.xml')
             try:
                 with os.fdopen(fd, 'wb') as stream:
                     stream.write(xml)
-                args = ['--tags', 'global:' + path]
-                if 'title' in mediafile.changed_fields():
-                    title = xml_safe(str(mediafile.metadata['tags']['title']))
-                    args.extend(['--edit', 'info', '--set', f"title={title}"])
+                args = ['--tags', 'global:' + (path if expected.find('Tag') is not None else '')]
+                if title != old_title:
+                    args.extend(['--edit', 'info'])
+                    args.extend(['--delete', 'title'] if title is None else ['--set', f'title={title}'])
+                store.create(mediafile.version, uid, old_title,
+                             ET.tostring(mediafile.source_xml, encoding='unicode'))
                 if file_version(mediafile.file) != mediafile.version:
                     return False, 'File changed on disk. Reopen it before saving.'
                 ok, output = self.run_mkvpropedit(mediafile, args)
@@ -2491,22 +2584,25 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             actual = MediaFile(mediafile.file)
             if actual.read_error:
                 return False, f"Could not verify saved tags: {actual.read_error}"
-            if tag_values(actual.source_xml) != tag_values(ET.fromstring(xml)):
+            if tag_values(actual.source_xml) != tag_values(expected):
                 return False, "Saved tags differ from the requested tags. Check the file before continuing."
+            if segment_info(tool_path('mkvmerge'), mediafile.file) != (uid, title):
+                return False, 'Could not verify the segment identity or title. Check the file before continuing.'
             if actual.version != file_version(mediafile.file):
                 return False, "File changed during verification. Reopen it before saving."
         except (OSError, ValueError, ET.LxmlError) as err:
             log.error("Save failed for %s: %s", mediafile.file, err)
             return False, str(err)
 
+        if restore is not None:
+            vars(mediafile).update(vars(actual))
+            return True, output
         mediafile.version = actual.version
         mediafile.source_xml = actual.source_xml
         mediafile.source_fields = actual.source_fields
         mediafile.tag_templates = actual.tag_templates
         mediafile.extra_tags = actual.extra_tags
         mediafile.snapshot()
-        if mediafile in self.model.mediafiles:
-            self.media_file_changed(mediafile)
         return True, output
 
     def revert_files(self):
@@ -2535,30 +2631,68 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             return 0
         return self.save_files(files)
 
-    def save_files(self, files):
-        """
-        Write the tags of each of `files`. One file that fails gets its own message as before; with several, the save
-        carries on past a failure and the files not saved are listed together at the end. Returns how many were saved.
-        """
+    def restore_backup(self):
+        file = self.current_media_file()
+        if file is None:
+            self.statusbar.showMessage('Select a file to restore.', 5000)
+            return
+        if file.changes:
+            QMessageBox.warning(self, 'Unsaved edits', 'Save or revert pending edits before restoring a backup.')
+            return
+        entries = Backups(app_settings().fileName(), file.file).entries()
+        if not entries:
+            QMessageBox.information(self, 'Restore backup', 'No backups found for this file.')
+            return
+        labels = [entry.stem for entry in entries]
+        choice, accepted = QtWidgets.QInputDialog.getItem(
+            self, 'Restore metadata backup', file.metadata['file_name'], labels, 0, False)
+        if not accepted:
+            return
+        if QMessageBox.question(self, 'Restore backup',
+                                f"Replace the global tags and segment title in {file.file} with the backup from {choice}?",
+                                QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel) == QMessageBox.Yes:
+            if self.save_files([file], restore=entries[labels.index(choice)]):
+                self.update_metadata_display(file.metadata)
+
+    def save_files(self, files, restore=None):
+        """Run disk operations serially off the GUI thread. Only publish verified results."""
         if not files:
             return 0
-        if len(files) == 1:
-            return 1 if self.write_tags(files[0]) else 0
+        if self.is_looking_up():
+            self.statusbar.showMessage('Finish the lookup before saving.', 5000)
+            return 0
+        jobs = [copy.copy(file) for file in files]
+        for job in jobs:
+            job.metadata = copy.deepcopy(job.metadata)
+
+        def operation(job):
+            return self.write_tags_quietly(job, restore)
+
+        batch = SaveBatch(jobs, operation)
+        progress = SaveProgress(self, batch, 'Restoring metadata' if restore else 'Saving metadata')
+        results = progress.run()
         failed = []
-        for count, file in enumerate(files, 1):
-            self.statusbar.showMessage(f'Saving {count} of {len(files)}: {file.metadata["file_name"]}')
-            ok, output = self.write_tags_quietly(file)
-            if not ok:
+        for file, job, (ok, output) in zip(files, jobs, results):
+            if ok:
+                vars(file).update(vars(job))
+                self.media_file_changed(file)
+            else:
                 failed.append((file, output))
-        saved = len(files) - len(failed)
-        self.statusbar.showMessage(f'Saved {saved} of {len(files)} file(s).', 10000)
+        saved = len(results) - len(failed)
+        message = f'Saved {saved} of {len(files)} file(s).'
+        if len(results) < len(files):
+            message += ' Stopped before the remaining files.'
+        self.statusbar.showMessage(message, 10000)
         if failed:
-            details = '\n\n'.join(f'{os.path.basename(file.file)}:\n{output}' for file, output in failed)
-            box = QMessageBox(QMessageBox.Warning, 'Save failed',
-                              f'{len(failed)} of {len(files)} file(s) failed to save or verify. Their changes are kept.',
-                              QMessageBox.Ok, self)
-            box.setDetailedText(details)
-            box.exec_()
+            details = '\n\n'.join(f'{file.file}:\n{output}' for file, output in failed)
+            if len(files) == 1:
+                QMessageBox.warning(self, 'Save or verification failed', details)
+            else:
+                box = QMessageBox(QMessageBox.Warning, 'Save failed',
+                                  f'{len(failed)} of {len(files)} file(s) failed to save or verify. Their changes are kept.',
+                                  QMessageBox.Ok, self)
+                box.setDetailedText(details)
+                box.exec_()
         return saved
 
     #
