@@ -1,8 +1,9 @@
 # Python packages needed by tagmkv.py. Install with:
 #   pip install -r requirements.txt
 #
-# mkvtoolnix (mkvextract, mkvpropedit) is also required, but it is a
+# mkvtoolnix (mkvextract, mkvpropedit, mkvmerge) is also required, but it is a
 # system package, not a pip one. See the README.
 PyQt5
 tmdbv3api
 lxml>=5
+requests>=2.31
