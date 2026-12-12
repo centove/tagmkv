@@ -34,6 +34,7 @@ from tmdbv3api import *
 from tmdbv3api.exceptions import TMDbException
 
 import exchange
+import desktop_tools
 import translations
 import review_tools
 from session_recovery import Journal
@@ -336,6 +337,14 @@ def validate_tag_xml(root):
             ET.DTD(source).assertValid(root)
     except (OSError, ET.LxmlError) as err:
         raise ValueError(f"Tag XML validation failed: {err}") from err
+
+
+def backup_xml(content):
+    root = parse_tag_xml(io.BytesIO(content.encode('utf8')))
+    if root.tag != 'Tags' or root.xpath('Tag/Targets/*[contains(local-name(), "UID")]'):
+        raise ValueError('Expected a global tag backup.')
+    validate_tag_xml(root)
+    return root
 
 
 def file_version(path):
@@ -1102,7 +1111,7 @@ class SearchResults(QDialog):
         super(SearchResults, self).__init__(parent)
         self.w = loadUi(os.path.join(APP_DIR, 'ui', 'tmdb_lookup_results.ui'), self)
         self.tmdb = tmdb
-        self.tmdb_config = Configuration().info()
+        self.tmdb_config = getattr(parent, 'tmdb_config', None) or Configuration().info()
         self.search_results = results
         self.poster_reply = None
         self.ReleaseDate.clear() 
@@ -1580,6 +1589,9 @@ class SettingsDialog(QDialog):
         self.backup_count.setToolTip('Older backups are pruned on the next backup of each file.')
         QtWidgets.QFormLayout(backups).addRow('Backups to keep per file', self.backup_count)
         layout.addWidget(backups)
+        self.auto_updates = QtWidgets.QCheckBox('Check GitHub for updates weekly at startup')
+        self.auto_updates.setChecked(app_settings().value('updates/automatic', False, type=bool))
+        layout.addWidget(self.auto_updates)
 
         logging_box = QtWidgets.QGroupBox('Logging')
         form = QtWidgets.QFormLayout(logging_box)
@@ -1626,6 +1638,7 @@ class SettingsDialog(QDialog):
         """
         for tool in self.TOOLS:
             set_setting(f'tools/{tool}', self.tool_edits[tool].text())
+        app_settings().setValue('updates/automatic', self.auto_updates.isChecked())
         set_setting('backups/keep', str(self.backup_count.value()))
         level = self.log_level.currentText()
         if level != parse_log_level(get_setting('logging/level')):
@@ -1659,6 +1672,8 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         # Set while the UI is being filled from a file, so the edit handlers don't treat it as a user edit.
         self.updating_display = False
         self.setupUi(self)
+        self.setWindowIcon(QtGui.QIcon(desktop_tools.ICON))
+        self.lookup_cache = tmdb_tools.LookupCache()
         self.model = MediaFileModel()
         self.journal = Journal(self, app_settings().fileName())
         self.media_file_view.setModel(self.model)
@@ -1699,6 +1714,14 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.setup_scrolling_form()
         self.setup_log_window()
         self.setup_navigation()
+        self.menuHelp = self.add_menu('&Help')
+        self.actionUpdates = self.menuHelp.addAction('Check for Updates…', self.check_updates)
+        self.menuHelp.addSeparator()
+        self.actionAbout = self.menuHelp.addAction('&About tagmkv', lambda: desktop_tools.about(self))
+        self.actionAbout.setMenuRole(QtWidgets.QAction.AboutRole)
+        self.default_keys = desktop_tools.bind_shortcuts(self, app_settings())
+        if app_settings().value('updates/automatic', False, type=bool):
+            QTimer.singleShot(3000, self.automatic_update)
         self.setup_load_progress()
         self.restore_window_state()
 
@@ -1767,10 +1790,44 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         log.info("Connecting to TMDB")
         self.media_file_metadata_lookup_btn.setEnabled(False)
         self.statusbar.showMessage('Connecting to TMDB...')
+        self.lookup_cache = tmdb_tools.LookupCache()
         worker = Worker(self.setup_tmdb, key, progress_callback=None)
         worker.signals.result.connect(self.tmdb_ready)
         worker.signals.error.connect(self.tmdb_failed)
         self.threadpool.start(worker)
+
+    def automatic_update(self):
+        settings = app_settings()
+        last = QDate.fromString(settings.value('updates/last', '', type=str), Qt.ISODate)
+        if settings.value('updates/automatic', False, type=bool) and (
+                not last.isValid() or last.daysTo(QDate.currentDate()) >= 7):
+            self.check_updates(automatic=True)
+
+    def check_updates(self, checked=False, *, automatic=False):
+        if not self.actionUpdates.isEnabled():
+            return
+        self.actionUpdates.setEnabled(False)
+        self.update_silent = automatic
+        worker = Worker(desktop_tools.latest_release, progress_callback=None)
+        worker.signals.result.connect(self.update_result)
+        worker.signals.error.connect(self.update_error)
+        self.threadpool.start(worker)
+
+    def update_result(self, version):
+        self.actionUpdates.setEnabled(True)
+        app_settings().setValue('updates/last', QDate.currentDate().toString(Qt.ISODate))
+        if not self.update_silent or (version and desktop_tools.newer(version)):
+            desktop_tools.show_release(self, version)
+
+    def update_error(self, error):
+        self.actionUpdates.setEnabled(True)
+        if not self.update_silent:
+            QMessageBox.warning(self, 'Updates', 'Could not check GitHub for updates. Try again later.')
+
+    def edit_shortcuts(self):
+        dialog = desktop_tools.Shortcuts(self, app_settings())
+        dialog.exec_()
+        dialog.deleteLater()
 
     def prompt_api_key(self, message=None):
         """
@@ -1815,6 +1872,9 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.actionRestore = QtWidgets.QAction('Restore Metadata Backup…', self)
         self.menuFile.insertAction(self.actionCloseFile, self.actionRestore)
         self.actionRestore.triggered.connect(self.restore_backup)
+        self.actionBackups = QtWidgets.QAction('Backup Manager…', self)
+        self.menuFile.insertAction(self.actionRestore, self.actionBackups)
+        self.actionBackups.triggered.connect(self.manage_backups)
         self.actionSetApiKey = QtWidgets.QAction('Set TMDB API &Key...', self)
         self.actionSetApiKey.triggered.connect(lambda: self.prompt_api_key())
         self.menuFile.insertAction(self.actionQuit, self.actionSetApiKey)
@@ -1840,6 +1900,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.actionCrew = self.menuEdit.addAction('Edit Crew…', lambda: self.edit_credits('crew'))
         self.actionSeason = self.menuEdit.addAction('Match Selected Season…', self.match_season)
         self.menuEdit.addSeparator()
+        self.actionShortcuts = self.menuEdit.addAction('Keyboard Shortcuts…', self.edit_shortcuts)
         self.actionPreferences = QtWidgets.QAction('&Preferences...', self)
         self.actionPreferences.setMenuRole(QtWidgets.QAction.PreferencesRole)
         self.actionPreferences.setShortcut('Ctrl+,')
@@ -1941,7 +2002,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.actionCompare = self.menuView.addAction('Pending Changes…', self.compare_edits)
         self.actionCompare.setShortcut('Ctrl+Shift+D')
         self.actionSeries = self.menuView.addAction('Series Overview…', self.series_overview)
-        self.actionChecks = self.menuView.addAction('Metadata Checks…', self.metadata_checks)
+        self.actionChecks = self.menuView.addAction('Metadata Quality Dashboard…', self.metadata_checks)
         # Open short the first time, a saved layout (see restore_window_state) keeps whatever height it was left at.
         self.log_dock_sized = False
         self.actionShowLog.triggered.connect(self.size_log_window)
@@ -1970,7 +2031,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
         self.previous_file_btn = QtWidgets.QPushButton(self.actionPreviousFile.icon(), 'Previous')
         self.previous_file_btn.setObjectName('previous_file_btn')
-        self.previous_file_btn.setToolTip('Show the previous file (Alt+Left)')
+        self.previous_file_btn.setToolTip('Show the previous file')
         self.previous_file_btn.clicked.connect(self.actionPreviousFile.trigger)
         self.file_position_label = QtWidgets.QLabel()
         self.file_position_label.setObjectName('file_position_label')
@@ -1978,7 +2039,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.file_position_label.setMinimumWidth(70)
         self.next_file_btn = QtWidgets.QPushButton(self.actionNextFile.icon(), 'Next')
         self.next_file_btn.setObjectName('next_file_btn')
-        self.next_file_btn.setToolTip('Show the next file (Alt+Right)')
+        self.next_file_btn.setToolTip('Show the next file')
         self.next_file_btn.clicked.connect(self.actionNextFile.trigger)
         self.lookup_stop_btn = QtWidgets.QPushButton(standard_icon('process-stop', SP.SP_BrowserStop), 'Stop')
         self.lookup_stop_btn.setObjectName('lookup_stop_btn')
@@ -2376,7 +2437,9 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         tags['genre'] = '|'.join(genres)
         tags['tmdb'] = f"tv/{show['id']}"
         episode = Episode()
-        episode_details = episode.details(show['id'], tags['season'], tags['episode'], append_to_response="credits")
+        identity = (show['id'], tags['season'], tags['episode'])
+        episode_details = self.lookup_cache.get(('episode', *identity),
+                                                lambda: episode.details(*identity, append_to_response='credits'))
         tags['title'] = episode_details['name']
         tags['description'] = episode_details['overview']
         tags['date_released'] = episode_details['air_date']
@@ -2453,13 +2516,15 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
                 return 'not_found'
             log.debug("TV lookup of %r for %s", term, file.metadata['file_name'])
             tv = TV()
-            choice = self.choose_result(file, tv.search(term), can_skip)
+            results = self.lookup_cache.get(('tv-search', term), lambda: list(tv.search(term)))
+            choice = self.choose_result(file, results, can_skip)
             if choice is None:
                 log.warning("No TV show found for %r", term)
                 return 'not_found'
             if choice in ('skip', 'cancel'):
                 return choice
-            proposed = self.media_file_fill_show_tags(file, tv.details(choice['id']))
+            show = self.lookup_cache.get(('tv', choice['id']), lambda: tv.details(choice['id']))
+            proposed = self.media_file_fill_show_tags(file, show)
         elif media_type == 9:
             term = (tags.get('title') or '').strip()
             if not term:
@@ -2467,7 +2532,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
                 return 'not_found'
             log.debug("Movie lookup of %r for %s", term, file.metadata['file_name'])
             try:
-                results = Search().movies(term, adult = True)
+                results = self.lookup_cache.get(('movie-search', term), lambda: list(Search().movies(term, adult=True)))
             except TMDbException:
                 results = []
             choice = self.choose_result(file, results, can_skip)
@@ -2476,7 +2541,9 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
                 return 'not_found'
             if choice in ('skip', 'cancel'):
                 return choice
-            proposed = self.media_file_fill_movie_tags(file, Movie().details(choice['id'], append_to_response='credits'))
+            movie = self.lookup_cache.get(('movie', choice['id']),
+                                          lambda: Movie().details(choice['id'], append_to_response='credits'))
+            proposed = self.media_file_fill_movie_tags(file, movie)
         else:
             log.warning("No metadata lookup for %s (%s)", file.metadata['file_name'],
                         MediaFile.media_types.get(media_type, media_type))
@@ -2819,8 +2886,30 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         dialog = ArtworkDialog(self, file)
         dialog.tmdb_button.clicked.connect(lambda: self.choose_poster(dialog, file))
         if dialog.exec_() == QDialog.Accepted:
-            self.apply_fields([file], dialog.images)
+            if dialog.batch.isChecked() and dialog.cover:
+                self.assign_artwork(file, dialog.images, dialog.role)
+            else:
+                self.apply_fields([file], dialog.images)
         dialog.deleteLater()
+
+    def assign_artwork(self, source, images, role):
+        others = [file for file in self.selected_media_files() if file is not source]
+        if QMessageBox.question(self, 'Assign artwork',
+                                f'Replace {ROLES[role]} on {len(others)} other files, including pending artwork edits?',
+                                QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel) != QMessageBox.Yes:
+            return
+        try:
+            for file in others:
+                if file.read_error:
+                    raise ValueError(f'Cannot read {file.file}')
+                file.load_cover(role)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, 'No artwork changes applied', str(error))
+            return
+        self.apply_fields([source], images)
+        # UIDs belong to the source MKV, never to a different file.
+        cover = images[role]
+        self.apply_fields(others, {role: Cover(cover.name, cover.data, cover.description)})
 
     def metadata_checks(self):
         files = list(self.model.mediafiles)
@@ -2934,10 +3023,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             if restore is not None:
                 record = store.read(restore, mediafile.version, uid, full=True)
                 content, title = record['xml'], record['title']
-                root = parse_tag_xml(io.BytesIO(content.encode('utf8')))
-                if root.tag != 'Tags' or root.xpath('Tag/Targets/*[contains(local-name(), "UID")]'):
-                    raise ValueError('Expected a global tag backup.')
-                validate_tag_xml(root)
+                root = backup_xml(content)
                 xml = ET.tostring(root, encoding='utf8')
             elif 'title' in mediafile.changed_fields():
                 title = xml_safe(str(mediafile.metadata['tags']['title'])) or None
@@ -3044,6 +3130,24 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             return 0
         return self.save_files(files)
 
+    def manage_backups(self):
+        file = self.current_media_file()
+        if not file:
+            self.statusbar.showMessage('Select a file to manage backups.', 5000)
+            return
+        try:
+            if file.read_error or file_version(file.file) != file.version:
+                raise ValueError('Reopen the file before comparing backups.')
+            uid, title = segment_info(tool_path('mkvmerge'), file.file)
+            store = Backups(app_settings().fileName(), file.file)
+            dialog = desktop_tools.BackupsDialog(self, file, store, uid, title, backup_xml)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, 'Cannot open backups', str(error))
+            return
+        if dialog.exec_() == QDialog.Accepted and dialog.path and not file.changes:
+            self.confirm_restore(file, dialog.path)
+        dialog.deleteLater()
+
     def restore_backup(self):
         file = self.current_media_file()
         if file is None:
@@ -3061,10 +3165,13 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             self, 'Restore metadata backup', file.metadata['file_name'], labels, 0, False)
         if not accepted:
             return
+        self.confirm_restore(file, entries[labels.index(choice)])
+
+    def confirm_restore(self, file, path):
         if QMessageBox.question(self, 'Restore backup',
-                                f"Restore tags, segment title and any backed-up artwork in {file.file} from {choice}?",
+                                f"Restore tags, segment title and any backed-up artwork in {file.file} from {path.stem}?",
                                 QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel) == QMessageBox.Yes:
-            if self.save_files([file], restore=entries[labels.index(choice)]):
+            if self.save_files([file], restore=path):
                 self.update_metadata_display(file.metadata)
 
     def save_files(self, files, restore=None):
@@ -3291,12 +3398,18 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Tag Media files with metadata from the Internet.')
     parser.add_argument('--log', type=str.upper, dest='loglevel', choices=LOG_LEVELS, default=None,
                         help='log level for this run, overriding logging/level in the settings')
+    parser.add_argument('--version', action='version', version='tagmkv ' + desktop_tools.VERSION)
     parser.add_argument('--check-install', action='store_true', help='check Qt and bundled resources, then exit')
     parser.add_argument('files', nargs=argparse.REMAINDER)
     args = parser.parse_args()
     setup_console_logging(args.loglevel or get_setting('logging/level'))
     app = QApplication(sys.argv)
+    app.setDesktopFileName(desktop_tools.APP_ID)
+    app.setApplicationVersion(desktop_tools.VERSION)
+    app.setWindowIcon(QtGui.QIcon(desktop_tools.ICON))
     if args.check_install:
+        if app.windowIcon().pixmap(48).isNull():
+            raise SystemExit('Missing application icon')
         window = QtWidgets.QMainWindow()
         Ui_MainWindow().setupUi(window)
         for ui in ('tmdb_lookup_results.ui', 'tv_lookup_results.ui'):

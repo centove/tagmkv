@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=tagmkv
+GenericName=Matroska Metadata Editor
+Comment=Edit movie and TV episode tags and cover artwork
+Exec=tagmkv %F
+TryExec=tagmkv
+Icon=io.github.centove.tagmkv
+Terminal=false
+Categories=AudioVideo;Video;AudioVideoEditing;
+Keywords=Matroska;MKV;metadata;tags;artwork;TMDB;
+MimeType=video/x-matroska;audio/x-matroska;video/webm;audio/webm;

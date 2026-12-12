@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.centove.tagmkv</id>
+  <name>tagmkv</name>
+  <summary>Edit Matroska movie and TV episode metadata</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <developer id="io.github.centove"><name>tagmkv contributors</name></developer>
+  <description>
+    <p>Organize your Matroska library by editing titles, descriptions, credits and artwork.
+    Compare changes before saving and restore previous metadata from local backups.</p>
+    <p>Apply templates to several files, check for missing episodes and optionally use a TMDB
+    API key to look up movies, TV seasons and posters.</p>
+  </description>
+  <launchable type="desktop-id">io.github.centove.tagmkv.desktop</launchable>
+  <provides><binary>tagmkv</binary></provides>
+  <url type="homepage">https://github.com/centove/tagmkv</url>
+  <url type="bugtracker">https://github.com/centove/tagmkv/issues</url>
+  <content_rating type="oars-1.1"/>
+</component>

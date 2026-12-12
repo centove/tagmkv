@@ -1,5 +1,6 @@
 [Setup]
 AppName=tagmkv
+SetupIconFile={#Icon}
 AppVersion={#Version}
 DefaultDirName={localappdata}\Programs\tagmkv
 PrivilegesRequired=lowest

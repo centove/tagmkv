@@ -20,7 +20,7 @@ def matches_role(name, role):
     return re.fullmatch(stem + r'\.(jpg|jpeg|png)', name, re.I)
 
 
-def image_format(data):
+def image_format(data, *, dimensions=False):
     if not 0 < len(data) <= MAX_BYTES:
         raise ValueError('Choose an image up to 16 MiB.')
     buffer = QtCore.QBuffer()
@@ -33,6 +33,8 @@ def image_format(data):
     size = reader.size()
     if size.isEmpty() or size.width() * size.height() > 24000000:
         raise ValueError('Choose a readable image up to 24 megapixels.')
+    if dimensions:
+        return size
     reader.setScaledSize(size.scaled(400, 360, QtCore.Qt.KeepAspectRatio))
     image = reader.read()
     if image.isNull():
@@ -108,6 +110,51 @@ def attachment_args(folder, previous, desired, role='cover'):
     return args + ['--add-attachment', str(path)]
 
 
+def crop_cover(cover, rect):
+    size = image_format(cover.data, dimensions=True)
+    if not rect.isValid() or not QtCore.QRect(QtCore.QPoint(), size).contains(rect):
+        raise ValueError('Select a rectangle inside the image.')
+    source = QtGui.QImage.fromData(cover.data)
+    if source.isNull():
+        raise ValueError('Cannot decode artwork.')
+    output = QtCore.QBuffer()
+    output.open(QtCore.QIODevice.WriteOnly)
+    fmt = 'PNG' if cover.name.lower().endswith('.png') else 'JPEG'
+    if not source.copy(rect).save(output, fmt, 94 if fmt == 'JPEG' else -1):
+        raise ValueError('Cannot encode artwork.')
+    data = bytes(output.data())
+    image_format(data)
+    return Cover(cover.name, data, cover.description, cover.uid)
+
+
+class CropPreview(W.QLabel):
+    def __init__(self, cover):
+        super().__init__()
+        self.size_px = image_format(cover.data, dimensions=True)
+        self.setPixmap(QtGui.QPixmap.fromImage(image_format(cover.data)[1]))
+        self.setFixedSize(self.pixmap().size())
+        self.setCursor(QtCore.Qt.CrossCursor)
+        self.band = W.QRubberBand(W.QRubberBand.Rectangle, self)
+        self.origin = None
+        self.selection = QtCore.QRect()
+
+    def mousePressEvent(self, event):
+        self.origin = event.pos()
+        self.band.setGeometry(QtCore.QRect(self.origin, self.origin))
+        self.band.show()
+
+    def mouseMoveEvent(self, event):
+        if self.origin is not None:
+            self.band.setGeometry(QtCore.QRect(self.origin, event.pos()).normalized().intersected(self.rect()))
+
+    def mouseReleaseEvent(self, event):
+        self.mouseMoveEvent(event)
+        self.origin = None
+        area = self.band.geometry()
+        scale = QtGui.QTransform.fromScale(self.size_px.width() / self.width(), self.size_px.height() / self.height())
+        self.selection = scale.mapRect(area).intersected(QtCore.QRect(QtCore.QPoint(), self.size_px))
+
+
 class ArtworkDialog(W.QDialog):
     def __init__(self, parent, file):
         super().__init__(parent)
@@ -127,6 +174,12 @@ class ArtworkDialog(W.QDialog):
         layout.addWidget(self.preview)
         self.caption = W.QLabel()
         layout.addWidget(self.caption)
+        self.crop = W.QPushButton('Crop image…')
+        self.crop.clicked.connect(self.crop_image)
+        layout.addWidget(self.crop)
+        self.batch = W.QCheckBox('Also assign the displayed image to the other selected files')
+        self.batch.setVisible(hasattr(parent, 'selected_media_files') and len(parent.selected_media_files()) > 1)
+        layout.addWidget(self.batch)
         buttons = W.QDialogButtonBox(W.QDialogButtonBox.Cancel)
         self.tmdb_button = buttons.addButton('TMDB posters…', W.QDialogButtonBox.ActionRole)
         buttons.addButton('Choose image…', W.QDialogButtonBox.ActionRole).clicked.connect(self.choose)
@@ -156,12 +209,34 @@ class ArtworkDialog(W.QDialog):
             cover = Cover(self.role + Path(cover.name).suffix, cover.data, cover.description)
         self.images[self.role] = self.cover = cover
         self.remove.setEnabled(cover is not None)
+        self.crop.setEnabled(cover is not None)
+        self.batch.setChecked(False)
+        self.batch.setEnabled(cover is not None)
         if cover is None:
             self.preview.setText('No artwork in this slot')
             self.caption.setText('Choose a JPEG or PNG cover. Changes take effect on Save.')
         else:
             self.preview.setPixmap(QtGui.QPixmap.fromImage(image_format(cover.data)[1]))
-            self.caption.setText(f'{cover.name}  ·  {len(cover.data) / 1024:.1f} KiB  ·  Changes take effect on Save.')
+            size = image_format(cover.data, dimensions=True)
+            self.caption.setText(f'{cover.name}  ·  {size.width()} × {size.height()} px  ·  {len(cover.data) / 1024:.1f} KiB')
+
+    def crop_image(self):
+        dialog = W.QDialog(self)
+        dialog.setWindowTitle('Crop artwork')
+        layout = W.QVBoxLayout(dialog)
+        layout.addWidget(W.QLabel('Drag a rectangle over the area to keep.'))
+        preview = CropPreview(self.cover)
+        layout.addWidget(preview, 0, QtCore.Qt.AlignCenter)
+        buttons = W.QDialogButtonBox(W.QDialogButtonBox.Ok | W.QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec_() == W.QDialog.Accepted:
+            try:
+                self.show_cover(crop_cover(self.cover, preview.selection))
+            except ValueError as error:
+                W.QMessageBox.warning(self, 'Cannot crop artwork', str(error))
+        dialog.deleteLater()
 
     def choose(self):
         name, _ = W.QFileDialog.getOpenFileName(self, 'Choose artwork', '', 'Images (*.png *.jpg *.jpeg *.PNG *.JPG *.JPEG)')

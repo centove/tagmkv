@@ -1,9 +1,12 @@
+<img src="packaging/tagmkv.svg" width="96" alt="tagmkv icon">
+
 # tagmkv
-Tag a MKV file with global metadata
+Edit global Matroska metadata and artwork for movies and TV episodes.
+
 # Requirements
 - python3
 - [mkvtoolnix](https://mkvtoolnix.download/) (`mkvextract`, `mkvpropedit` and `mkvmerge` on your PATH or set in Preferences)
-- The Python packages listed in [requirements.txt](requirements.txt) (PyQt5, tmdbv3api, lxml)
+- The Python packages listed in [requirements.txt](requirements.txt) (PyQt5, tmdbv3api, lxml, requests)
 
 ## Install
 Install mkvtoolnix with your system package manager, for example `sudo apt install mkvtoolnix` on Debian/Ubuntu or `brew install mkvtoolnix` on macOS.
@@ -46,6 +49,18 @@ Edit > Preferences, or edit the file while tagmkv is not running. A blank value 
     level=INFO                  ; DEBUG, INFO, WARNING, ERROR or CRITICAL
 
 The window size and position, and whether the log window is open, are remembered there too.
+
+## Desktop controls
+
+**Help > About tagmkv** shows the packaged version, license and project link. Source checkouts
+show “Development build”. Run `tagmkv --version` to print the numeric version.
+**Help > Check for Updates** looks up the latest published GitHub release. Automatic checks
+are off by default. Enable weekly startup checks in **Edit > Preferences** to get a prompt
+when a newer version is available. Opening its release page is optional. No downloads or
+installations run automatically.
+
+Use **Edit > Keyboard Shortcuts** to record a key combination, clear an assignment or restore
+defaults. Conflicting shortcuts are rejected. Accepted changes are saved in `tagmkv.ini`.
 
 ## Logging
 tagmkv logs what it does (files opened and saved, TMDB lookups, errors) to the console and to a log window you can
@@ -125,8 +140,12 @@ ISO 639-2/B and IETF codes and are marked non-default.
 It lists duplicate paths and gaps from episode 1 through the highest open episode in each
 season. It cannot infer missing finales, entirely absent seasons or episodes outside that range.
 
-**View > Metadata Checks** lists all open files and includes pending edits. It flags missing fields,
-invalid release dates, duplicate episodes, unreadable tags and movie/TV identifier mismatches.
+**View > Metadata Quality Dashboard** shows each file’s completeness and the filtered average.
+A movie gets equal credit for title, description, genres and a valid release date. TV episodes
+also need show, season and episode. Unreadable files score zero. These scores include values
+inferred from filenames. Duplicate episodes and ID conflicts are separate findings.
+The dashboard includes pending edits and suggests fixes for missing fields, invalid dates,
+unreadable tags and conflicting metadata.
 Double-click a row to visit the file, or filter by a finding and click **Select listed files**
 to work on the matching files together. These checks are advisory.
 
@@ -149,7 +168,11 @@ Switch slots to stage a primary cover, two alternate posters (poster2 and poster
 (backdrop) and a thumbnail (small_cover). Each slot uses its own attachment filename and extension.
 Choose a JPEG or PNG up to 16 MiB and 24 megapixels. The editor recognizes cover.jpg, cover.jpeg,
 cover.png and the equivalent poster names. It refuses ambiguous files with multiple primary covers.
-Other attachments are left alone. Apply stages the image in memory. Save writes and verifies it.
+Other attachments are left alone. The preview reports original pixel dimensions and file size.
+Choose **Crop image** and drag over the area to keep. Cropping re-encodes the selected image.
+With multiple files selected, check **Also assign the displayed image** and confirm to replace
+that slot across the selection. Other slots on the destinations stay unchanged. Apply stages
+the edits with per-file undo. Save writes and verifies them.
 
 Filename parsing recognizes episodes such as `Show.S2E103.Pilot`, `Show.2x103.Pilot` and
 `Show - Season 2 Episode 103 - Pilot`. Common release suffixes such as `2160p.WEB-DL.x265`
@@ -159,6 +182,10 @@ Embedded metadata still takes precedence. Season matching skips multi-episode na
 and show the release year and TMDB ID to distinguish remakes.
 
 ## TMDB artwork and season matching
+
+Successful searches, details, season responses and poster listings are cached in memory for
+15 minutes, with up to 128 entries each for the main lookup and the season/artwork tools.
+Changing the API key separates the cached results. Failed requests are retried on the next lookup.
 
 In **Edit > Artwork**, choose **TMDB posters**, search by movie or show name, select a title,
 and pick a poster by language and dimensions. Preview the downloaded image, then choose **Use poster**
@@ -196,6 +223,11 @@ file under `backups/` beside `tagmkv.ini`. Changing the setting alone deletes no
 The JSON records contain the file path and metadata. When artwork changes, the backup also records
 the previous image or its absence for each changed slot. Restoring a metadata-only backup leaves existing artwork alone.
 Backups do not contain video or audio.
+
+**File > Backup Manager** lists backups for the current file by UTC timestamp. Preview the
+saved XML and segment title, review a comparison against disk, or inspect backed-up artwork.
+Deleting an individual backup requires confirmation and is permanent. Restore is disabled
+while edits are pending. The existing quick restore command remains available.
 
 To roll back, select the file, choose **File > Restore Metadata Backup**, pick a UTC timestamp
 and confirm. This writes directly to disk and backs up the current metadata first, so you can
@@ -241,7 +273,6 @@ Check the log, resolve the problem and reopen the file. Other files in a batch c
 
 This works for me and my layout, feel free to modify and send pull requests for enhancements/fixes.
 
-
 ## Tests
 Tests run with Qt offscreen and TMDB stubbed. The artwork integration test uses FFmpeg and
 MKVToolNix on a temporary MKV and skips if either is unavailable. CI installs both.
@@ -250,6 +281,15 @@ MKVToolNix on a temporary MKV and skips if either is unavailable. CI installs bo
     pytest
 
 ## Desktop installers
+
+The Debian package installs `/usr/bin/tagmkv` as a link to the application in
+`/usr/lib/tagmkv/`. The launcher in `/usr/share/applications/` accepts multiple local files
+and advertises Matroska and WebM. The AppStream catalog entry in `/usr/share/metainfo/`
+and the scalable and raster hicolor icons share the ID `io.github.centove.tagmkv`.
+Desktop menus and software centers may refresh their indexes at different times. Installing
+the package does not submit it to a distribution repository.
+
+The build renders `packaging/tagmkv.svg` into native Windows and macOS icons and Linux PNGs.
 
 The **Build desktop packages** workflow runs on pull requests changing packaging, its workflow
 or runtime requirements. For manual runs in GitHub Actions, provide a numeric version
