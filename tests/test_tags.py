@@ -478,3 +478,91 @@ def test_internal_entities_are_written_back_as_text(media_file, mkvextract):
     xml = media_file('Some Movie.mkv').GenerateXML()
     assert b'&i;' not in xml
     assert simple(level(parse(xml), 50), 'COMMENT') == ['a inner b']
+
+
+@pytest.mark.parametrize('xml', ['<Tags><Tag>', '<Other/>', '<Tags><Tag><Simple/></Tag></Tags>'])
+def test_unreadable_tags_block_save(media_file, mkvextract, xml):
+    mkvextract.xml = xml
+    media = media_file('original.mkv')
+    media.set_tag('TITLE', 'Edited')
+    ok, message = tagmkv.MainWindow.write_tags_quietly(None, media)
+    assert not ok and 'could not be read' in message
+    assert media.changes and len(mkvextract.calls) == 1
+
+
+def test_extraction_failure_blocks_save(media_file, mkvextract):
+    mkvextract.error = OSError('extraction failed')
+    media = media_file('original.mkv')
+    ok, message = tagmkv.MainWindow.write_tags_quietly(None, media)
+    assert not ok and 'extraction failed' in message
+    assert len(mkvextract.calls) == 1
+
+
+def test_invalid_output_blocks_save(media_file, mkvextract):
+    mkvextract.xml = '''<Tags><Tag><Targets/><Simple><Name>COMMENT</Name>
+        <String>Text</String><Unknown/></Simple></Tag></Tags>'''
+    media = media_file('original.mkv')
+    ok, message = tagmkv.MainWindow.write_tags_quietly(None, media)
+    assert not ok and 'validation failed' in message
+    assert len(mkvextract.calls) == 1
+
+
+@pytest.mark.parametrize('language', ['TagLanguageIETF', 'TagLanguageBCP47'])
+def test_language_across_separate_tags(media_file, mkvextract, language):
+    mkvextract.xml = f'''<Tags>
+      <Tag><Targets/><Simple><Name>TITLE</Name><String>Original</String>
+        <{language}>en-GB</{language}></Simple></Tag>
+      <Tag><Targets/><Simple><Name>TITLE</Name><String>Autre</String>
+        <{language}>fr</{language}></Simple></Tag></Tags>'''
+    media = media_file('x.mkv')
+    assert media.metadata['tags']['title'] == 'Original'
+    media.set_tag('TITLE', 'Edited')
+    titles = parse(media.GenerateXML()).xpath('Tag/Simple[Name="TITLE"]')
+    assert [(s.findtext('String'), s.findtext(language)) for s in titles] == [('Edited', 'en-GB'), ('Autre', 'fr')]
+
+
+def test_nested_actor_and_language_survive_edit(media_file, mkvextract):
+    mkvextract.xml = '''<Tags><Tag><Targets/>
+      <Simple><Name>TITLE</Name><TagLanguage>fra</TagLanguage><String>Bonjour</String></Simple>
+      <Simple><Name>ACTOR</Name><String>A</String>
+        <Simple><Name>URL</Name><String>https://example.com</String></Simple>
+        <Simple><Name>CHARACTER</Name><String>B</String><TagLanguage>fra</TagLanguage></Simple>
+      </Simple></Tag></Tags>'''
+    media = media_file('x.mkv')
+    media.metadata['tags']['cast'][0]['character'] = 'C'
+    root = parse(media.GenerateXML())
+    assert root.xpath('Tag/Simple[Name="TITLE"]/TagLanguage/text()') == ['fra']
+    actor = root.xpath('Tag/Simple[Name="ACTOR"]')[0]
+    assert simple(actor, 'URL') == ['https://example.com']
+    assert simple(actor, 'CHARACTER') == ['C']
+    assert actor.xpath('Simple[Name="CHARACTER"]/TagLanguage/text()') == ['fra']
+
+
+@pytest.mark.parametrize('number', ['2', 'special'])
+def test_episode_target_without_show(media_file, mkvextract, number):
+    mkvextract.xml = f'''<Tags><Tag><Targets><TargetType>EPISODE</TargetType></Targets>
+      <Simple><Name>PART_NUMBER</Name><String>{number}</String></Simple></Tag></Tags>'''
+    media = media_file('x.mkv')
+    assert media.is_tvshow()
+    assert simple(level(parse(media.GenerateXML()), 50), 'PART_NUMBER') == [number]
+
+
+def test_track_title_is_not_a_global_tag(media_file, mkvextract):
+    mkvextract.xml = '''<Tags><Tag><Targets><TrackUID>123</TrackUID></Targets>
+      <Simple><Name>TITLE</Name><String>Track</String></Simple></Tag></Tags>'''
+    media = media_file('Movie.mkv')
+    assert media.metadata['tags']['title'] == 'Movie'
+    assert b'Track' not in media.GenerateXML()
+
+
+def test_character_translation_survives_edit(media_file, mkvextract):
+    mkvextract.xml = '''<Tags><Tag><Targets/><Simple><Name>ACTOR</Name><String>A</String>
+      <Simple><Name>CHARACTER</Name><String>King</String><TagLanguage>eng</TagLanguage></Simple>
+      <Simple><Name>CHARACTER</Name><String>Roi</String><TagLanguage>fra</TagLanguage></Simple>
+    </Simple></Tag></Tags>'''
+    media = media_file('x.mkv')
+    actor = media.metadata['tags']['cast'][0]
+    assert actor['character'] == 'King'
+    actor['character'] = 'The King'
+    root = parse(media.GenerateXML())
+    assert simple(root.xpath('Tag/Simple[Name="ACTOR"]')[0], 'CHARACTER') == ['The King', 'Roi']
