@@ -45,7 +45,7 @@ def debian(folder, bundle):
     (package / 'DEBIAN/control').write_text(
         f'Package: tagmkv\nVersion: {VERSION}\nArchitecture: {arch}\nSection: video\nPriority: optional\n'
         'Maintainer: tagmkv contributors <centove@users.noreply.github.com>\n'
-        'Depends: mkvtoolnix, libgl1, libegl1, libxkbcommon-x11-0, libxcb-xinerama0, libxcb-cursor0, '
+        'Depends: mkvtoolnix, libstdc++6, libgl1, libegl1, libxkbcommon-x11-0, libxcb-xinerama0, libxcb-cursor0, '
         'libfontconfig1, libdbus-1-3, libxcb-icccm4, libxcb-image0, libxcb-keysyms1, libxcb-render-util0\n'
         'Description: Desktop editor for Matroska metadata and cover artwork\n')
     # Package files must remain readable after dpkg installs them as root.
@@ -55,6 +55,8 @@ def debian(folder, bundle):
     archive = OUTPUT / f'tagmkv_{VERSION}_{arch}.deb'
     run('dpkg-deb', '--root-owner-group', '-Zgzip', '--build', package, archive)
     run('dpkg-deb', '--extract', archive, folder / 'installed')
+    if any((folder / 'installed').rglob('libstdc++.so*')):
+        raise RuntimeError('Debian package must use the system libstdc++6')
     check(folder / 'installed/usr/bin/tagmkv')
 
 
@@ -80,6 +82,11 @@ def build(folder):
     executable = bundle / ('tagmkv.exe' if sys.platform == 'win32' else 'tagmkv')
     if sys.platform == 'darwin':
         executable = bundle.with_suffix('.app') / 'Contents/MacOS/tagmkv'
+    if sys.platform == 'linux':
+        # Use Debian's C++ runtime for Qt and MKVToolNix, even when a launcher
+        # already included the PyInstaller directory in LD_LIBRARY_PATH.
+        for library in bundle.rglob('libstdc++.so*'):
+            library.unlink()
     check(executable)
     OUTPUT.mkdir(exist_ok=True)
     if sys.platform == 'linux':
