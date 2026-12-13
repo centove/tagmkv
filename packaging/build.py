@@ -46,7 +46,7 @@ def debian(folder, bundle):
         f'Package: tagmkv\nVersion: {VERSION}\nArchitecture: {arch}\nSection: video\nPriority: optional\n'
         'Maintainer: tagmkv contributors <centove@users.noreply.github.com>\n'
         'Depends: gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-libav, '
-        'libgstreamer-plugins-base1.0-0, libpulse0, mkvtoolnix, libstdc++6, libgl1, libegl1, libxkbcommon-x11-0, libxcb-xinerama0, libxcb-cursor0, '
+        'libgstreamer-plugins-base1.0-0, libpulse0, libpulse-mainloop-glib0, mkvtoolnix, libstdc++6, libgl1, libegl1, libxkbcommon-x11-0, libxcb-xinerama0, libxcb-cursor0, '
         'libfontconfig1, libdbus-1-3, libxcb-icccm4, libxcb-image0, libxcb-keysyms1, libxcb-render-util0\n'
         'Description: Desktop editor for Matroska metadata and cover artwork\n')
     # Package files must remain readable after dpkg installs them as root.

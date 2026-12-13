@@ -16,6 +16,6 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install Qt, FFmpeg and MKVToolNix
-        run: sudo apt-get update && sudo apt-get install -y libgl1 libegl1 libxkbcommon0 libfontconfig1 libdbus-1-3 ffmpeg mkvtoolnix gstreamer1.0-plugins-base gstreamer1.0-plugins-good libpulse0
+        run: sudo apt-get update && sudo apt-get install -y libgl1 libegl1 libxkbcommon0 libfontconfig1 libdbus-1-3 ffmpeg mkvtoolnix gstreamer1.0-plugins-base gstreamer1.0-plugins-good libpulse0 libpulse-mainloop-glib0
       - run: pip install -r requirements-dev.txt
       - run: pytest -v

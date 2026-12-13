@@ -171,7 +171,7 @@ Playback uses Qt Multimedia and the codecs installed on your system. Seeking
 uses millisecond timestamps. Actual frame accuracy depends on the codec and
 playback backend. If preview is unavailable you can still edit chapters manually.
 For Linux source installs, install the Qt Multimedia playback dependencies with
-`sudo apt install gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-libav libpulse0`.
+`sudo apt install gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-libav libpulse0 libpulse-mainloop-glib0`.
 The Debian package declares these dependencies.
 
 #### Auto Chapters
