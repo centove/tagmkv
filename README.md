@@ -338,7 +338,17 @@ The build renders `packaging/tagmkv.svg` into native Windows and macOS icons and
 The **Build desktop packages** workflow runs on pull requests changing packaging, its workflow
 or runtime requirements. For manual runs in GitHub Actions, provide a numeric version
 such as `1.2.3`. It builds an unsigned Debian package, Windows setup executable and macOS disk image
-on native runners, then uploads workflow artifacts. Pull requests and manual runs stop there.
+on native runners, then uploads workflow artifacts. Pull requests and manual runs with
+**Publish GitHub Release** unchecked stop there.
+
+To publish from the web, open **Actions > Build desktop packages > Run workflow**,
+select **main**, enter an unused version such as `0.9.2` without the `v` prefix and check
+**Publish GitHub Release**. The placeholder `0.0.0` is for test builds only.
+After desktop validation, installer builds and checksum verification succeed, the workflow
+creates `v0.9.2` at the exact commit built. Manual publication refuses existing tags and
+releases. If publication fails after tag creation, verify the tag and any draft release
+before completing publication with the artifacts from that run.
+
 Pushing a new three-part version tag such as `v1.2.3` triggers the native builds using that version.
 After all three installers pass verification, the workflow creates a GitHub release with generated
 notes, all three installers and `SHA256SUMS`. Download all four assets into one directory and
