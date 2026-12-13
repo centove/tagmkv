@@ -343,7 +343,9 @@ Pushing a new three-part version tag such as `v1.2.3` triggers the native builds
 After all three installers pass verification, the workflow creates a GitHub release with generated
 notes, all three installers and `SHA256SUMS`. Download all four assets into one directory and
 run `sha256sum --check SHA256SUMS` to verify the downloads. Download only
-builds you trust. The Linux package depends on MKVToolNix. On Windows and macOS install MKVToolNix
+builds you trust. The Debian package uses system MKVToolNix and `libstdc++6`.
+Run `tagmkv --check-install` after upgrading to check that all three tools start. Reopen
+files that previously had tag read errors before saving. On Windows and macOS install MKVToolNix
 separately and configure tool paths in Preferences if necessary.
 
 For a local build, use Python 3.12 on the target OS. Install dpkg and mkvtoolnix on Debian, Inno Setup 6 on Windows,
