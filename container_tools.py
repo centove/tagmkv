@@ -71,6 +71,11 @@ def timestamp(text):
     return f"{int(h):02d}:{m}:{s}.{(fraction or '').ljust(9, '0')}"
 
 
+def nanoseconds(value):
+    h, m, s, ns = map(int, re.split('[:.]', timestamp(value)))
+    return (h * 3600 + m * 60 + s) * SECOND + ns
+
+
 def add_uid(node, tag):
     if node.find(tag) is None:
         node.insert(0, ET.Element(tag))
@@ -255,10 +260,9 @@ def chapter_duration(info):
     video = next((v for v in videos if v.get('default_track')), videos[0])
     for key in ('tag_duration', 'tag_duration_eng'):
         try:
-            h, m, s, ns = map(int, re.split('[:.]', timestamp(video.get(key))))
+            duration = nanoseconds(video.get(key))
         except (TypeError, ValueError):
             continue
-        duration = (3600 * h + 60 * m + s) * SECOND + ns
         if duration:
             return duration, 'Main video'
     duration = info['container']['properties'].get('duration')
@@ -327,7 +331,7 @@ class AutoChapters(W.QDialog):
 
 
 class Chapters(W.QDialog):
-    def __init__(self, parent, xml, duration_provider=None):
+    def __init__(self, parent, xml, duration_provider=None, filename=None):
         super().__init__(parent)
         self.table, buttons = table_dialog(self, 'Chapters', ['Start', 'Title', 'Edition', 'End (optional)'])
         for label, operation in [('Add', self.add), ('Remove', self.remove),
@@ -335,12 +339,126 @@ class Chapters(W.QDialog):
             buttons.addButton(label, W.QDialogButtonBox.ActionRole).clicked.connect(operation)
         self.layout().insertWidget(0, W.QLabel('Times use HH:MM:SS. Edit the first title in each chapter. Save writes the changes.'))
         self.duration_provider = duration_provider
+        self.player = None
+        actions = W.QHBoxLayout()
+        self.layout().insertLayout(1, actions)
         if duration_provider:
             auto = W.QPushButton('Auto Chapters…')
             auto.clicked.connect(self.auto_chapters)
-            self.layout().insertWidget(1, auto, 0, Qt.AlignLeft)
+            actions.addWidget(auto)
+        if filename:
+            preview = W.QPushButton('Video preview')
+            preview.setCheckable(True)
+            preview.toggled.connect(lambda checked: self.preview(checked, preview, filename))
+            actions.addWidget(preview)
+        actions.addStretch()
         self.root = parse_chapters(xml)
         self.refresh()
+
+    def preview(self, enabled, button, filename):
+        if enabled:
+            try:
+                from chapter_player import Player
+                self.player = Player(self, filename)
+            except (ImportError, RuntimeError, OSError) as error:
+                button.setChecked(False)
+                W.QMessageBox.warning(self, 'Video preview unavailable', str(error))
+                return
+            self.layout().insertWidget(2, self.player, 2)
+            self.layout().setStretchFactor(self.table, 1)
+            self.compact_size = self.size()
+            self.resize(self.width(), min(780, self.screen().availableGeometry().height() - 80))
+            if self.table.currentRow() < 0 and self.atoms:
+                self.table.setCurrentCell(0, 1)
+        elif self.player:
+            self.player.shutdown()
+            self.player.hide()
+            self.player.deleteLater()
+            self.player = None
+            self.resize(self.compact_size)
+
+    def done(self, result):
+        if self.player:
+            self.player.shutdown()
+        super().done(result)
+
+    def mark_position(self, column, ms):
+        """Apply a playhead edit, keeping shared boundaries between siblings joined."""
+        if self.checked() is None:
+            return
+        row = self.table.currentRow()
+        time = chapter_time(ms * 1_000_000)
+        if not self.atoms:
+            if column is None:
+                self.add()
+                self.table.item(0, 0).setText(time)
+            return
+        if row < 0:
+            if column is not None:
+                return
+            row = 0
+        atom = self.atoms[row]
+        parent = atom.getparent()
+        siblings = parent.findall('ChapterAtom')
+        index = siblings.index(atom)
+
+        def stamp(node, field='ChapterTimeStart'):
+            return node.findtext(field)
+
+        def warn(message):
+            W.QMessageBox.warning(self, 'Check chapter position', message)
+
+        position = ms * 1_000_000
+        if parent.tag == 'ChapterAtom' or any(node.find('ChapterAtom') is not None for node in siblings):
+            return warn('Use the chapter table to edit nested chapters and their parent boundaries.')
+        if column is None:
+            if any(nanoseconds(stamp(node)) == position for node in siblings):
+                return warn('A chapter already starts here.')
+            later = next((i for i, node in enumerate(siblings) if nanoseconds(stamp(node)) > position), len(siblings))
+            previous = siblings[later - 1] if later else None
+            new = ET.Element('ChapterAtom')
+            add_uid(new, 'ChapterUID')
+            ET.SubElement(new, 'ChapterTimeStart').text = time
+            if previous is not None and previous.find('ChapterTimeEnd') is not None:
+                end = previous.find('ChapterTimeEnd')
+                if nanoseconds(end.text) > position:
+                    ET.SubElement(new, 'ChapterTimeEnd').text = end.text
+                    end.text = time
+            if later < len(siblings):
+                siblings[later].addprevious(new)
+            else:
+                parent.append(new)
+            self.refresh()
+            self.table.setCurrentCell(self.atoms.index(new), 1)
+            return
+
+        start, end = stamp(atom), stamp(atom, 'ChapterTimeEnd')
+        previous = siblings[index - 1] if index else None
+        following = siblings[index + 1] if index + 1 < len(siblings) else None
+        if column == 0:
+            if ((end and position >= nanoseconds(end)) or
+                    (previous is not None and position <= nanoseconds(stamp(previous))) or
+                    (following is not None and position >= nanoseconds(stamp(following)))):
+                return warn('Choose a start between the neighboring starts and before the chapter end.')
+            if previous is not None:
+                previous_end = stamp(previous, 'ChapterTimeEnd')
+                if previous_end == start:
+                    self.table.item(self.atoms.index(previous), 3).setText(time)
+                elif previous_end and position < nanoseconds(previous_end):
+                    return warn('The start would overlap the previous chapter.')
+        else:
+            if position <= nanoseconds(start):
+                return warn('The chapter end must follow its start.')
+            if following is not None and stamp(following) == end:
+                limit = stamp(following, 'ChapterTimeEnd')
+                if not limit and index + 2 < len(siblings):
+                    limit = stamp(siblings[index + 2])
+                if limit and position >= nanoseconds(limit):
+                    return warn('Choose a position before the next chapter ends.')
+                self.table.item(self.atoms.index(following), 0).setText(time)
+            elif following is not None and position > nanoseconds(stamp(following)):
+                return warn('The end would overlap the next chapter.')
+        self.table.item(row, column).setText(time)
 
     def auto_chapters(self):
         try:
