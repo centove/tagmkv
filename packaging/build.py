@@ -45,7 +45,8 @@ def debian(folder, bundle):
     (package / 'DEBIAN/control').write_text(
         f'Package: tagmkv\nVersion: {VERSION}\nArchitecture: {arch}\nSection: video\nPriority: optional\n'
         'Maintainer: tagmkv contributors <centove@users.noreply.github.com>\n'
-        'Depends: mkvtoolnix, libstdc++6, libgl1, libegl1, libxkbcommon-x11-0, libxcb-xinerama0, libxcb-cursor0, '
+        'Depends: gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-libav, '
+        'libgstreamer-plugins-base1.0-0, libpulse0, mkvtoolnix, libstdc++6, libgl1, libegl1, libxkbcommon-x11-0, libxcb-xinerama0, libxcb-cursor0, '
         'libfontconfig1, libdbus-1-3, libxcb-icccm4, libxcb-image0, libxcb-keysyms1, libxcb-render-util0\n'
         'Description: Desktop editor for Matroska metadata and cover artwork\n')
     # Package files must remain readable after dpkg installs them as root.
@@ -87,6 +88,12 @@ def build(folder):
         # already included the PyInstaller directory in LD_LIBRARY_PATH.
         for library in bundle.rglob('libstdc++.so*'):
             library.unlink()
+        # System GStreamer plugins need the matching GStreamer and GLib runtimes.
+        # Keep Qt's own mediaservice plugins in their subdirectory.
+        for pattern in ('libgst*-1.0.so*', 'libglib-2.0.so*', 'libgobject-2.0.so*',
+                        'libgmodule-2.0.so*', 'libgio-2.0.so*', 'libpulse*.so*'):
+            for library in (bundle / '_internal').glob(pattern):
+                library.unlink()
     check(executable)
     OUTPUT.mkdir(exist_ok=True)
     if sys.platform == 'linux':

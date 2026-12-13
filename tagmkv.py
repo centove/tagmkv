@@ -2990,7 +2990,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
                     info = container_tools.identify(tool_path('mkvmerge'), file.file)
                     return container_tools.chapter_duration(info)
 
-                dialog = container_tools.Chapters(self, file.metadata['tags'][key], duration)
+                dialog = container_tools.Chapters(self, file.metadata['tags'][key], duration, file.file)
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, 'Cannot read ' + key, str(error))
             return

@@ -150,6 +150,32 @@ and optional end. Enter times as `HH:MM:SS` with up to nine decimal places. New 
 append to the selected edition. Editing preserves nested chapters and alternate titles.
 Removing a parent removes its children after confirmation.
 
+#### Video preview
+
+In **Edit > Chapters**, turn on **Video preview** to watch the current file.
+Play, pause or mute the video. Click or drag on the timeline to pause and seek,
+or use the 5-second and 0.1-second buttons for finer adjustments. Ticks above
+the timeline show chapter starts. Select a chapter in the table to highlight
+its tick, then use **Go to start** or **Go to end** to check a boundary.
+
+- **Set start here** and **Set end here** use the playhead position. Moving
+  a shared boundary also moves the matching end or start of its neighbor.
+- **Add chapter here** inserts a marker in time order in the selected edition.
+  Inside a chapter with an explicit end, it splits the chapter and keeps the old
+  end on the new chapter. Enter a title in the table.
+- Use the table for editions with nested chapters. The preview controls edit flat chapters.
+  Choose **Apply** to stage changes, **Save** to write them or **Cancel**
+  to discard changes made in the dialog.
+
+Playback uses Qt Multimedia and the codecs installed on your system. Seeking
+uses millisecond timestamps. Actual frame accuracy depends on the codec and
+playback backend. If preview is unavailable you can still edit chapters manually.
+For Linux source installs, install the Qt Multimedia playback dependencies with
+`sudo apt install gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-libav libpulse0`.
+The Debian package declares these dependencies.
+
+#### Auto Chapters
+
 Choose **Auto Chapters** to divide the main video into evenly spaced chapters.
 Set a target length in whole minutes (default 5). The preview rounds the chapter
 count to the nearest whole number, with a minimum of one, and shows the resulting
