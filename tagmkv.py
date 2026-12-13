@@ -36,6 +36,7 @@ from tmdbv3api.exceptions import TMDbException
 import exchange
 import desktop_tools
 import container_tools
+from mkvtools import run_tool
 import file_tools
 import translations
 import review_tools
@@ -590,8 +591,8 @@ class MediaFile():
         os.close(fd)
         try:
             try:
-                subprocess.run([tool_path('mkvextract'), self.file, 'tags', '--global-tags', temp_file],
-                               text = True, check = True, capture_output = True)
+                run_tool([tool_path('mkvextract'), self.file, 'tags', '--global-tags', temp_file],
+                         text=True, check=True, capture_output=True)
             except subprocess.CalledProcessError as err:
                 # mkvextract reports its errors on stdout, so show both streams.
                 output = ((err.stdout or '') + (err.stderr or '')).strip()
@@ -3099,7 +3100,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
     def run_mkvpropedit(self, mediafile, args):
         cmd = [tool_path('mkvpropedit'), '--gui-mode', str(mediafile.file)] + args
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True)
+            result = run_tool(cmd, capture_output=True, text=True)
         except OSError as err:
             return False, f"Could not run mkvpropedit: {err}"
         if result.returncode == 1:
@@ -3577,7 +3578,7 @@ if __name__ == '__main__':
     parser.add_argument('--log', type=str.upper, dest='loglevel', choices=LOG_LEVELS, default=None,
                         help='log level for this run, overriding logging/level in the settings')
     parser.add_argument('--version', action='version', version='tagmkv ' + desktop_tools.VERSION)
-    parser.add_argument('--check-install', action='store_true', help='check Qt and bundled resources, then exit')
+    parser.add_argument('--check-install', action='store_true', help='check Qt, resources and Linux MKVToolNix programs, then exit')
     parser.add_argument('files', nargs=argparse.REMAINDER)
     args = parser.parse_args()
     setup_console_logging(args.loglevel or get_setting('logging/level'))
@@ -3593,6 +3594,9 @@ if __name__ == '__main__':
         for ui in ('tmdb_lookup_results.ui', 'tv_lookup_results.ui'):
             uic.loadUiType(os.path.join(APP_DIR, 'ui', ui))
         validate_tag_xml(ET.fromstring(b'<Tags><Tag><Targets/><Simple><Name>TITLE</Name><String>Test</String></Simple></Tag></Tags>'))
+        if sys.platform.startswith('linux'):
+            for tool in SettingsDialog.TOOLS:
+                run_tool([tool_path(tool), '--version'], check=True, timeout=15)
         sys.exit(0)
     win = MainWindow(log_level=args.loglevel)
     win.show()
