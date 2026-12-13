@@ -4,7 +4,6 @@ import copy
 from pathlib import Path
 import re
 import secrets
-import subprocess
 import tempfile
 
 from lxml import etree as ET
@@ -12,6 +11,7 @@ from PyQt5 import QtWidgets as W
 from PyQt5.QtCore import Qt, QSaveFile, QIODevice
 
 from metadata_backup import identify
+from mkvtools import run_tool
 from translations import LEGACY
 
 
@@ -138,7 +138,7 @@ def read(file, key, tool):
         return ''
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / 'chapters.xml'
-        result = subprocess.run([tool('mkvextract'), file, 'chapters', str(path)], capture_output=True)
+        result = run_tool([tool('mkvextract'), file, 'chapters', str(path)], capture_output=True)
         if result.returncode not in (0, 1) or not path.exists() or not path.stat().st_size:
             raise ValueError('Cannot read the existing chapters.')
         xml = serialize(parse_chapters(path.read_bytes()))

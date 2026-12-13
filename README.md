@@ -346,7 +346,7 @@ run `sha256sum --check SHA256SUMS` to verify the downloads. Download only
 builds you trust. The Linux package depends on MKVToolNix. On Windows and macOS install MKVToolNix
 separately and configure tool paths in Preferences if necessary.
 
-For a local build, use Python 3.12 on the target OS. Install dpkg on Debian, Inno Setup 6 on Windows,
+For a local build, use Python 3.12 on the target OS. Install dpkg and mkvtoolnix on Debian, Inno Setup 6 on Windows,
 or use the system hdiutil on macOS. Run from the root of the checkout.
 
     python -m pip install -r requirements.txt pyinstaller==6.22.3
@@ -354,6 +354,7 @@ or use the system hdiutil on macOS. Run from the root of the checkout.
 
 Set `TAGMKV_VERSION` to override the local default `0.0.0`. Output goes in `dist/`.
 The build runs `tagmkv --check-install` with Qt offscreen to verify the UI resources and DTD.
+On Linux it also runs `mkvextract`, `mkvmerge` and `mkvpropedit` with `--version` using the host library path.
 It repeats this check from the extracted Debian package or mounted macOS disk image.
 On Windows, only GitHub Actions performs the silent install and checks the installed executable.
 Genre lists are now cached in the user's tagmkv settings. Old pickle files are ignored.

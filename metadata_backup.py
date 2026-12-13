@@ -4,13 +4,14 @@ import json
 import logging
 import os
 from pathlib import Path
-import subprocess
 import tempfile
 from datetime import datetime, timezone
 
+from mkvtools import run_tool
+
 
 def identify(command, filename):
-    result = subprocess.run([command, '-J', os.path.abspath(filename)], capture_output=True, encoding='utf-8')
+    result = run_tool([command, '-J', os.path.abspath(filename)], capture_output=True, encoding='utf-8')
     if result.returncode not in (0, 1):
         raise ValueError(f"Could not identify the segment with mkvmerge: {result.stderr or result.stdout}")
     data = json.loads(result.stdout)

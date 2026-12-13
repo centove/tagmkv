@@ -3,12 +3,12 @@ import base64
 from dataclasses import dataclass, field
 from pathlib import Path
 import re
-import subprocess
 import tempfile
 
 from PyQt5 import QtCore, QtGui, QtWidgets as W
 
 from metadata_backup import identify
+from mkvtools import run_tool
 
 MAX_BYTES = 16 * 1024 * 1024
 ROLES = {'cover': 'Primary cover', 'poster2': 'Alternate poster 2', 'poster3': 'Alternate poster 3',
@@ -83,8 +83,8 @@ def read_cover(filename, merge, extract, role='cover'):
         raise ValueError('Embedded artwork exceeds 16 MiB.')
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / 'image'
-        result = subprocess.run([extract, str(filename), 'attachments', f"{item['id']}:{path}"],
-                                capture_output=True, text=True)
+        result = run_tool([extract, str(filename), 'attachments', f"{item['id']}:{path}"],
+                          capture_output=True, text=True)
         if result.returncode not in (0, 1) or not path.exists() or path.stat().st_size != item['size']:
             raise ValueError('Could not extract the embedded artwork.')
         data = path.read_bytes()
