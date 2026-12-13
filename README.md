@@ -150,6 +150,21 @@ and optional end. Enter times as `HH:MM:SS` with up to nine decimal places. New 
 append to the selected edition. Editing preserves nested chapters and alternate titles.
 Removing a parent removes its children after confirmation.
 
+Choose **Auto Chapters** to divide the main video into evenly spaced chapters.
+Set a target length in whole minutes (default 5). The preview rounds the chapter
+count to the nearest whole number, with a minimum of one, and shows the resulting
+average length. For example, a 47-minute episode gets nine chapters of about 5 minutes
+13 seconds each, with no short final chapter.
+
+The editor uses the first enabled default video track, or the first enabled video
+track if none is marked as default. When the track has no usable duration tag,
+the preview labels the container duration as an estimate. It may include longer
+audio or subtitles. Generation requires a video track and allows up to 1,000 chapters.
+
+**Replace all chapters** replaces every edition in the editor, including unsaved
+chapter edits. Cancel the preview to keep them. You can edit the generated titles
+and times before **Apply**, then use **Save** to write the changes to the file.
+
 **Import XML** replaces the chapter list in the dialog. Use Matroska Chapters XML
 without a DTD, up to 16 MiB. **Export XML** writes the current list to an XML file.
 Accepting either editor stages changes for Undo, Redo and Save. Save backs up the

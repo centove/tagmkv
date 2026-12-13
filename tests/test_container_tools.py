@@ -123,3 +123,95 @@ def test_track_identity_is_protected():
         tools.track_args(original, [dict(original[0], uid=38)])
     assert tools.track_args(original, [dict(original[0], name='Music')]) == [
         '--edit', 'track:=37', '--set', 'name=Music']
+
+
+def test_main_video_duration():
+    videos = [dict(type='video', properties=p) for p in (
+        dict(default_track=True, enabled_track=False, tag_duration='00:00:01'),
+        dict(tag_duration='00:00:02'),
+        dict(default_track=True, tag_duration='00:00:03.125'))]
+    info = dict(tracks=videos, container=dict(properties=dict(duration=5 * tools.SECOND)))
+    assert tools.chapter_duration(info) == (3_125_000_000, 'Main video')
+    videos[-1]['properties']['default_track'] = False
+    assert tools.chapter_duration(info)[0] == 2 * tools.SECOND
+    videos[1]['properties']['tag_duration'] = 'invalid'
+    length, source = tools.chapter_duration(info)
+    assert length == 5 * tools.SECOND and 'estimate' in source
+    info['container']['properties'].clear()
+    with pytest.raises(ValueError, match='duration'):
+        tools.chapter_duration(info)
+    with pytest.raises(ValueError, match='video'):
+        tools.chapter_duration(dict(tracks=[dict(type='audio')]))
+
+
+def test_auto_chapters_preview_and_cancel(app, monkeypatch):
+    length = 47 * 60 * tools.SECOND + 1
+    dialog = tools.Chapters(None, '', lambda: (length, 'Main video'))
+    dialog.add()
+    dialog.table.item(0, 1).setText('Pending')
+
+    def cancel(preview):
+        assert preview.count == 9
+        assert 'Replace' in preview.generate.text()
+        preview.minutes.setValue(10)
+        assert preview.count == 5
+        return tools.W.QDialog.Rejected
+
+    monkeypatch.setattr(tools.AutoChapters, 'exec_', cancel)
+    dialog.auto_chapters()
+    assert dialog.table.item(0, 1).text() == 'Pending'
+    monkeypatch.setattr(tools.AutoChapters, 'exec_', lambda self: tools.W.QDialog.Accepted)
+    dialog.auto_chapters()
+    chapters = tools.parse_chapters(dialog.collect())
+    starts = chapters.xpath('//ChapterTimeStart/text()')
+    ends = chapters.xpath('//ChapterTimeEnd/text()')
+    assert len(starts) == 9 and starts[0] == '00:00:00.000000000'
+    assert starts[1:] == ends[:-1] and ends[-1] == '00:47:00.000000001'
+    assert chapters.xpath('//ChapterString/text()')[-1] == 'Chapter 09'
+    assert len(set(chapters.xpath('//ChapterUID/text()'))) == 9
+
+
+def test_auto_chapter_limits(app):
+    short = tools.AutoChapters(None, tools.SECOND, 'Main video', False)
+    assert short.count == 1
+    long = tools.AutoChapters(None, 100 * 3600 * tools.SECOND, 'Main video', False)
+    assert not long.generate.isEnabled()
+    long.minutes.setValue(10)
+    assert long.generate.isEnabled() and long.count == 600
+
+
+@pytest.mark.skipif(not all(shutil.which(tool) for tool in ('ffmpeg', 'mkvmerge', 'mkvextract', 'mkvpropedit')),
+                    reason='requires FFmpeg and MKVToolNix')
+def test_auto_chapters_save_video_length(window, tmp_path, monkeypatch):
+    win = window()
+    path = tmp_path / 'video.mkv'
+    subprocess.run(['ffmpeg', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=s=64x64:r=1:d=132',
+                    '-f', 'lavfi', '-i', 'anullsrc=r=8000:cl=mono:d=135', '-c:a', 'pcm_s16le',
+                    str(path)], check=True)
+    file = tagmkv.MediaFile(str(path))
+    win.model.append(file)
+    win.open_complete()
+    win.show_row(0, keep_selection=False)
+
+    def generate(preview):
+        preview.minutes.setValue(1)
+        assert preview.count == 2
+        return tools.W.QDialog.Accepted
+
+    def apply(dialog):
+        dialog.auto_chapters()
+        dialog.accept()
+        return dialog.result()
+
+    monkeypatch.setattr(tools.AutoChapters, 'exec_', generate)
+    monkeypatch.setattr(tools.Chapters, 'exec_', apply)
+    win.edit_container('chapters')
+    assert file.changed_fields() == {'chapters'}
+    assert file.move_history() and not file.changes
+    assert file.move_history(redo=True)
+    ok, detail = win.write_tags_quietly(file)
+    assert ok, detail
+    reopened = tagmkv.MediaFile(str(path))
+    reopened.load_container('chapters')
+    chapters = tools.parse_chapters(reopened.saved_tags['chapters'])
+    assert chapters.xpath('//ChapterTimeEnd/text()') == ['00:01:06.000000000', '00:02:12.000000000']
