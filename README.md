@@ -52,6 +52,10 @@ The window size and position, and whether the log window is open, are remembered
 
 ## Desktop controls
 
+Use **View > Editing toolbar** to show or hide the toolbar. Its position and visibility
+are saved with the window. The editor uses the desktop palette, labels controls for
+screen readers and marks unsaved files in bold.
+
 **Help > About tagmkv** shows the packaged version, license and project link. Source checkouts
 show “Development build”. Run `tagmkv --version` to print the numeric version.
 **Help > Check for Updates** looks up the latest published GitHub release. Automatic checks
@@ -135,7 +139,40 @@ to remove that translation. OK stages the edits together. Primary fields stay in
 editor. Repeated or nested language tags are protected. New translations carry both
 ISO 639-2/B and IETF codes and are marked non-default.
 
+## Tracks and chapters
+
+Choose **Edit > Track Metadata** for the current file to change video, audio and subtitle
+track names, languages (for example `en`, `fr-CA` or `und`) and default flags. Track UIDs
+identify the streams. Check the other defaults when changing which track should play.
+
+**Edit > Chapters** lets you add or remove chapters and edit their first title, start
+and optional end. Enter times as `HH:MM:SS` with up to nine decimal places. New chapters
+append to the selected edition. Editing preserves nested chapters and alternate titles.
+Removing a parent removes its children after confirmation.
+
+**Import XML** replaces the chapter list in the dialog. Use Matroska Chapters XML
+without a DTD, up to 16 MiB. **Export XML** writes the current list to an XML file.
+Accepting either editor stages changes for Undo, Redo and Save. Save backs up the
+affected metadata and verifies the result by reading the file again.
+
 ## Working with a library
+
+**File > Recent Folders** remembers up to 12 folders and includes a clear option.
+**File > Reopen Previous Library** opens the files listed at the last clean exit,
+skipping paths already open. Folder and file paths are stored in `tagmkv.ini`.
+Enable **Reopen the previous library at startup** in **Edit > Preferences** for
+automatic reopening. Explicit command-line paths take precedence.
+
+**File > Rename Selected Files** previews changes using separate movie and episode
+templates. Try `{title} ({year})` or `{show} - S{season:02}E{episode:02} - {title}`.
+Use `{original}` for the current filename without its extension. Accepted templates
+are saved. Resolve unsaved edits, missing fields and name conflicts before proceeding.
+
+Renames take effect immediately and cannot be undone with Undo. Files stay in the
+same directory and keep their extension. Matching backups follow the file. On POSIX
+systems the filesystem must support hard links. If a rename fails, the batch stops
+and previously completed renames remain in place.
+
 **View > Series Overview** groups open episodes by show name and season, including specials.
 It lists duplicate paths and gaps from episode 1 through the highest open episode in each
 season. It cannot infer missing finales, entirely absent seasons or episodes outside that range.
@@ -200,6 +237,13 @@ episode title, description, air date and show ID. Use the individual lookup for 
 **Apply selected** stages the edits. Use **Save** to write them.
 
 ## Reviewing TMDB results
+
+**View > Compare with TMDB** requests fresh details for the selected files using
+their linked TMDB IDs when available. Otherwise it searches by title or show name.
+The review labels missing, different, local-only and pending values. A difference
+alone does not establish which value is correct. All fields start unchecked.
+Use **Select missing only** to fill gaps while keeping pending edits, then import
+the selection and review it before saving.
 After you choose a match, compare the current and proposed values side by side. Select a cell to read
 its full contents. Check the fields you want and choose **Import selected**. Fields with pending manual
 edits and empty replacements start unchecked. Other changed fields start checked. In a batch, **Skip file**

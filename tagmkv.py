@@ -35,6 +35,8 @@ from tmdbv3api.exceptions import TMDbException
 
 import exchange
 import desktop_tools
+import container_tools
+import file_tools
 import translations
 import review_tools
 from session_recovery import Journal
@@ -128,10 +130,18 @@ class QtLogHandler(logging.Handler):
             self.handleError(record)
 
 
+def dark_palette():
+    return QApplication.palette().color(QtGui.QPalette.Base).lightness() < 128
+
+
+def error_style():
+    return 'color: #ff9999' if dark_palette() else 'color: #b42323'
+
+
 class LogWindow(QtWidgets.QDockWidget):
     """A dock showing tagmkv's log, coloured by level, with buttons to copy or clear it."""
     MAX_LINES = 5000
-    COLOURS = {logging.DEBUG: '#757575', logging.WARNING: '#e65100', logging.ERROR: '#c62828',
+    COLOURS = {logging.DEBUG: '#757575', logging.WARNING: '#a74400', logging.ERROR: '#c62828',
                logging.CRITICAL: '#c62828'}
 
     def __init__(self, parent=None):
@@ -163,6 +173,8 @@ class LogWindow(QtWidgets.QDockWidget):
 
     def append(self, message, levelno):
         colour = self.COLOURS.get(levelno)
+        if colour and dark_palette():
+            colour = {logging.DEBUG: '#bababa', logging.WARNING: '#ffc46b'}.get(levelno, '#ff9999')
         text = html.escape(message).replace('\n', '<br>')
         if colour:
             text = f'<span style="color:{colour}">{text}</span>'
@@ -431,6 +443,16 @@ class MediaFile():
             original = self.disk_cover() if role == 'cover' else self.disk_cover(role)
             for state in [self.saved_tags, self.metadata['tags'], *self.undo_stack, *self.redo_stack]:
                 state[role] = original
+
+    def load_container(self, key):
+        if self.read_error or self.version is None or file_version(self.file) != self.version:
+            raise ValueError('Cannot verify the file. Reopen it before editing tracks or chapters.')
+        if key not in self.saved_tags:
+            original = container_tools.read(self.file, key, tool_path)
+            if file_version(self.file) != self.version:
+                raise ValueError('File changed while reading. Reopen it before editing.')
+            for state in [self.saved_tags, self.metadata['tags'], *self.undo_stack, *self.redo_stack]:
+                state[key] = original
 
     def snapshot(self):
         self.saved_tags = copy.deepcopy(self.metadata['tags'])
@@ -1085,11 +1107,15 @@ class MediaFileModel(QtCore.QAbstractListModel):
         metadata = mediafile.get_media_file_metadata()
         if role == Qt.DisplayRole:
             return metadata['file_name']
-        if role == Qt.ForegroundRole:
-            if mediafile.changes:
-                return QColor(Qt.darkRed)
-            else:
-                return QColor(Qt.darkGreen)
+        if role in (Qt.AccessibleTextRole, Qt.ToolTipRole):
+            state = 'Read error' if mediafile.read_error else 'Unsaved changes' if mediafile.changes else 'Saved'
+            return f'{state} · {mediafile.file}'
+        if role == Qt.FontRole and mediafile.changes:
+            font = QApplication.font()
+            font.setBold(True)
+            return font
+        if role == Qt.ForegroundRole and mediafile.read_error:
+            return QColor('#ff9999' if dark_palette() else '#b42323')
 
     def rowCount(self, index):
         return len(self.mediafiles)
@@ -1407,6 +1433,7 @@ def load_media_files(paths, progress_callback, cancelled=never_cancelled, thread
                     more = urgent.get_nowait()
                 except queue.Empty:
                     return
+                file_tools.remember_folders(app_settings(), more)
                 files = matroska_files(more, cancelled)
                 log.info("Opening %d file(s) ahead of the running load", len(files))
                 total += len(files)
@@ -1418,6 +1445,8 @@ def load_media_files(paths, progress_callback, cancelled=never_cancelled, thread
         for done, (path, future) in enumerate(searches, 1):
             serve_urgent()
             files.extend(future.result())
+            if os.path.isdir(path):
+                file_tools.remember_folders(app_settings(), [path])
             progress_callback.emit(('searching', done, len(paths)))
         serve_urgent()
         if cancelled():
@@ -1515,7 +1544,7 @@ class ApiKeyDialog(QDialog):
         layout.addWidget(intro)
         self.message = QtWidgets.QLabel(message or '')
         self.message.setWordWrap(True)
-        self.message.setStyleSheet('color: #c62828')
+        self.message.setStyleSheet(error_style())
         self.message.setVisible(bool(message))
         layout.addWidget(self.message)
         self.key_edit = QtWidgets.QLineEdit(key)
@@ -1592,6 +1621,9 @@ class SettingsDialog(QDialog):
         self.auto_updates = QtWidgets.QCheckBox('Check GitHub for updates weekly at startup')
         self.auto_updates.setChecked(app_settings().value('updates/automatic', False, type=bool))
         layout.addWidget(self.auto_updates)
+        self.restore_library = QtWidgets.QCheckBox('Reopen the previous library at startup')
+        self.restore_library.setChecked(app_settings().value('library/restore', False, type=bool))
+        layout.addWidget(self.restore_library)
 
         logging_box = QtWidgets.QGroupBox('Logging')
         form = QtWidgets.QFormLayout(logging_box)
@@ -1626,7 +1658,7 @@ class SettingsDialog(QDialog):
             label.setStyleSheet('')
         else:
             label.setText(f'Not found. Install mkvtoolnix, or give the full path to {tool}.')
-            label.setStyleSheet('color: #c62828')
+            label.setStyleSheet(error_style())
 
     def api_key(self):
         return self.key_edit.text().strip()
@@ -1639,6 +1671,7 @@ class SettingsDialog(QDialog):
         for tool in self.TOOLS:
             set_setting(f'tools/{tool}', self.tool_edits[tool].text())
         app_settings().setValue('updates/automatic', self.auto_updates.isChecked())
+        app_settings().setValue('library/restore', self.restore_library.isChecked())
         set_setting('backups/keep', str(self.backup_count.value()))
         level = self.log_level.currentText()
         if level != parse_log_level(get_setting('logging/level')):
@@ -1708,12 +1741,14 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.entered_api_key = None
         # The files still to look up while a lookup runs, None when none is running. See start_lookup.
         self.lookup_queue = None
+        self.comparing_tmdb = False
 
         self.setup_menus()
         self.setup_icons()
         self.setup_scrolling_form()
         self.setup_log_window()
         self.setup_navigation()
+        self.setup_toolbar()
         self.menuHelp = self.add_menu('&Help')
         self.actionUpdates = self.menuHelp.addAction('Check for Updates…', self.check_updates)
         self.menuHelp.addSeparator()
@@ -1860,6 +1895,15 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         The menus added on top of the .ui file's File menu. Preferences goes in an Edit menu, last, with Ctrl+, as its
         shortcut, as the freedesktop and GNOME conventions have it.
         """
+        self.recent_folders = QtWidgets.QMenu('Recent Folders', self.menuFile)
+        self.recent_folders.aboutToShow.connect(self.populate_folders)
+        self.menuFile.insertMenu(self.actionSaveFile, self.recent_folders)
+        self.actionLibrary = QtWidgets.QAction('Reopen Previous Library', self)
+        self.actionLibrary.triggered.connect(self.reopen_library)
+        self.menuFile.insertAction(self.actionSaveFile, self.actionLibrary)
+        self.actionRename = QtWidgets.QAction('Rename Selected Files…', self)
+        self.actionRename.triggered.connect(self.rename_files)
+        self.menuFile.insertAction(self.actionCloseFile, self.actionRename)
         self.actionImport = QtWidgets.QAction('Import Metadata…', self)
         self.actionExport = QtWidgets.QAction('Export Metadata…', self)
         self.actionImport.triggered.connect(self.import_metadata)
@@ -1894,6 +1938,8 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.actionTransfer = self.menuEdit.addAction('Copy Metadata and Templates…', self.transfer_metadata)
         self.actionTranslations = self.menuEdit.addAction('Translations…', self.edit_translations)
         self.actionCustom = self.menuEdit.addAction('Custom Tags…', self.edit_custom)
+        self.actionTracks = self.menuEdit.addAction('Track Metadata…', lambda: self.edit_container('tracks'))
+        self.actionChapters = self.menuEdit.addAction('Chapters…', lambda: self.edit_container('chapters'))
         self.actionArtwork = self.menuEdit.addAction('Artwork…', self.edit_artwork)
         self.menuEdit.addSeparator()
         self.actionCast = self.menuEdit.addAction('Edit Cast…', lambda: self.edit_credits('cast'))
@@ -1917,9 +1963,62 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.menubar.addMenu(menu)
         return menu
 
+    def setup_toolbar(self):
+        tools = QtWidgets.QToolBar('Editing toolbar', self)
+        self.addToolBar(tools)
+        self.actionTMDBCompare.setIcon(standard_icon('system-search', SP.SP_FileDialogContentsView))
+        self.actionCompare.setIcon(standard_icon('document-properties', SP.SP_FileDialogDetailedView))
+        tools.setObjectName('editingToolbar')
+        tools.setAccessibleName('File and metadata tools')
+        tools.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        tools.setIconSize(QtCore.QSize(18, 18))
+        self.toolbar = tools
+        for group in (
+            [(self.actionOpenFiles, 'Open'), (self.actionOpenFolder, 'Folder'), (self.actionSaveFile, 'Save')],
+            [(self.actionUndo, 'Undo'), (self.actionRedo, 'Redo')],
+            [(self.actionTracks, 'Tracks'), (self.actionChapters, 'Chapters'), (self.actionArtwork, 'Artwork')],
+            [(self.actionTMDBCompare, 'Compare'), (self.actionCompare, 'Pending'), (self.actionRename, 'Rename')],
+        ):
+            if tools.actions():
+                tools.addSeparator()
+            for action, short in group:
+                action.setIconText(short)
+                action.setToolTip(action.text().replace('&', '').rstrip('.…'))
+                tools.addAction(action)
+                button = tools.widgetForAction(action)
+                button.setAccessibleName(action.toolTip())
+                if short in ('Open', 'Folder', 'Save', 'Undo', 'Redo'):
+                    button.setToolButtonStyle(Qt.ToolButtonIconOnly)
+        self.actionToolbar = tools.toggleViewAction()
+        self.menuView.addAction(self.actionToolbar)
+        for name, label in {
+            'view': 'Open media files', 'title': 'Title', 'description': 'Description',
+            'tvshow': 'Show', 'tvshow_season': 'Season', 'tvshow_episode': 'Episode',
+            'tvshow_summary': 'Show summary', 'genre_tag': 'Genres', 'genre_list': 'Genre choices',
+            'media_types': 'Media type', 'release_date': 'Release date', 'cast_view': 'Cast',
+            'crew_view': 'Crew', 'metadata_id': 'TMDB identifier', 'add_cast_member': 'Add cast member',
+            'remove_cast_member': 'Remove cast member', 'add_crew_member': 'Add crew member',
+            'delete_crew_member': 'Remove crew member', 'reset_genre': 'Clear genres',
+        }.items():
+            widget = getattr(self, 'media_file_' + name)
+            widget.setAccessibleName(label)
+            if isinstance(widget, QtWidgets.QAbstractButton):
+                widget.setToolTip(label)
+        self.media_file_view.setAlternatingRowColors(True)
+        self.media_file_view.setSpacing(2)
+        self.media_file_view.setTextElideMode(Qt.ElideMiddle)
+        self.media_file_file_name.setTextFormat(Qt.PlainText)
+        self.media_file_file_path.setTextFormat(Qt.PlainText)
+
     def setup_icons(self):
         """Theme icons for the menu items and buttons, see standard_icon."""
         icons = {
+            self.actionTracks: ('audio-x-generic', SP.SP_MediaVolume),
+            self.actionChapters: ('view-list-ordered', SP.SP_FileDialogListView),
+            self.actionArtwork: ('image-x-generic', SP.SP_FileDialogContentsView),
+            self.actionRename: ('edit-rename', SP.SP_FileDialogNewFolder),
+            self.actionUndo: ('edit-undo', SP.SP_ArrowBack),
+            self.actionRedo: ('edit-redo', SP.SP_ArrowForward),
             self.actionOpenFiles: ('document-open', SP.SP_DialogOpenButton),
             self.actionOpenFolder: ('folder-open', 'document-open-folder', SP.SP_DirOpenIcon),
             self.actionSaveFile: ('document-save', SP.SP_DialogSaveButton),
@@ -2002,6 +2101,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.actionCompare = self.menuView.addAction('Pending Changes…', self.compare_edits)
         self.actionCompare.setShortcut('Ctrl+Shift+D')
         self.actionSeries = self.menuView.addAction('Series Overview…', self.series_overview)
+        self.actionTMDBCompare = self.menuView.addAction('Compare with TMDB…', self.compare_tmdb)
         self.actionChecks = self.menuView.addAction('Metadata Quality Dashboard…', self.metadata_checks)
         # Open short the first time, a saved layout (see restore_window_state) keeps whatever height it was left at.
         self.log_dock_sized = False
@@ -2177,6 +2277,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             event.ignore()
             return
         settings = app_settings()
+        settings.setValue('library/files', [os.path.abspath(f.file) for f in self.model.mediafiles])
         settings.setValue('window/geometry', self.saveGeometry())
         settings.setValue('window/state', self.saveState())
         settings.sync()
@@ -2499,6 +2600,14 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         log.debug("Search results dialog cancelled")
         return 'cancel'
 
+    def compare_tmdb(self):
+        if not self.tmdb:
+            self.statusbar.showMessage('Configure TMDB in Preferences and wait for connection.', 5000)
+            return
+        if self.start_lookup(self.selected_media_files()):
+            self.lookup_cache = tmdb_tools.LookupCache()
+            self.comparing_tmdb = True
+
     def lookup_file(self, file, can_skip=False):
         """
         Look `file` up on TMDB by its show name (TV) or title (movie) and fill in its tags. Returns 'filled',
@@ -2509,46 +2618,37 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             media_type = int(tags.get('media_type'))
         except (TypeError, ValueError):
             media_type = 0
-        if media_type == 10:
-            term = (tags.get('show') or '').strip()
+        if media_type not in (9, 10):
+            return 'unsupported'
+        tv = TV() if media_type == 10 else None
+        kind = 'tv' if media_type == 10 else 'movie'
+        identity = re.fullmatch(kind + r'/([0-9]+)', str(tags.get('tmdb', '')))
+        if self.comparing_tmdb and identity:
+            choice = {'id': int(identity.group(1))}
+        else:
+            term = (tags.get('show' if tv else 'title') or '').strip()
             if not term:
-                log.warning("Not looking up %s: it has no show name", file.metadata['file_name'])
                 return 'not_found'
-            log.debug("TV lookup of %r for %s", term, file.metadata['file_name'])
-            tv = TV()
-            results = self.lookup_cache.get(('tv-search', term), lambda: list(tv.search(term)))
-            choice = self.choose_result(file, results, can_skip)
-            if choice is None:
-                log.warning("No TV show found for %r", term)
-                return 'not_found'
-            if choice in ('skip', 'cancel'):
-                return choice
-            show = self.lookup_cache.get(('tv', choice['id']), lambda: tv.details(choice['id']))
-            proposed = self.media_file_fill_show_tags(file, show)
-        elif media_type == 9:
-            term = (tags.get('title') or '').strip()
-            if not term:
-                log.warning("Not looking up %s: it has no title", file.metadata['file_name'])
-                return 'not_found'
-            log.debug("Movie lookup of %r for %s", term, file.metadata['file_name'])
             try:
-                results = self.lookup_cache.get(('movie-search', term), lambda: list(Search().movies(term, adult=True)))
+                results = self.lookup_cache.get((kind + '-search', term),
+                                                lambda: list(tv.search(term) if tv else Search().movies(term, adult=True)))
             except TMDbException:
+                if tv:
+                    raise
                 results = []
             choice = self.choose_result(file, results, can_skip)
             if choice is None:
-                log.warning("No movie found for %r", term)
                 return 'not_found'
             if choice in ('skip', 'cancel'):
                 return choice
+        if tv:
+            show = self.lookup_cache.get(('tv', choice['id']), lambda: tv.details(choice['id']))
+            proposed = self.media_file_fill_show_tags(file, show)
+        else:
             movie = self.lookup_cache.get(('movie', choice['id']),
                                           lambda: Movie().details(choice['id'], append_to_response='credits'))
             proposed = self.media_file_fill_movie_tags(file, movie)
-        else:
-            log.warning("No metadata lookup for %s (%s)", file.metadata['file_name'],
-                        MediaFile.media_types.get(media_type, media_type))
-            return 'unsupported'
-        review = ImportReview(self, file, proposed, can_skip)
+        review = ImportReview(self, file, proposed, can_skip, compare=self.comparing_tmdb)
         if not review.rows:
             review.deleteLater()
             self.lookup_note = 'Metadata already matches TMDB.'
@@ -2640,6 +2740,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
     def finish_lookup(self):
         stopped = self.lookup_stopped and bool(self.lookup_queue)
         self.lookup_queue = None
+        self.comparing_tmdb = False
         self.lookup_stop_btn.hide()
         self.media_file_metadata_lookup_btn.setEnabled(self.tmdb is not None)
         self.update_navigation()
@@ -2873,6 +2974,22 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         except (ValueError, TypeError, KeyError) as error:
             QMessageBox.warning(dialog, 'Poster search failed', str(error))
 
+    def edit_container(self, key):
+        file = self.current_media_file()
+        if not file:
+            self.statusbar.showMessage('Select a file first.', 5000)
+            return
+        try:
+            file.load_container(key)
+            editor = container_tools.Tracks if key == 'tracks' else container_tools.Chapters
+            dialog = editor(self, file.metadata['tags'][key])
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, 'Cannot read ' + key, str(error))
+            return
+        if dialog.exec_() == QDialog.Accepted:
+            self.apply_fields([file], {key: dialog.value})
+        dialog.deleteLater()
+
     def edit_artwork(self):
         file = self.current_media_file()
         if file is None:
@@ -3028,29 +3145,39 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             elif 'title' in mediafile.changed_fields():
                 title = xml_safe(str(mediafile.metadata['tags']['title'])) or None
 
-            images, originals, artwork_backup = {}, {}, {}
+            images, originals, backup_fields = {}, {}, {}
             changed = record if restore is not None else mediafile.changed_fields()
             for role in ROLES:
                 if role in changed:
                     previous = originals[role] = mediafile.disk_cover(role)
                     images[role] = (Cover.from_record(record[role], role) if restore is not None
                                     else mediafile.metadata['tags'][role])
-                    artwork_backup[role] = previous.record() if previous else None
+                    backup_fields[role] = previous.record() if previous else None
+            container_edits = {}
+            for key in container_tools.FIELDS:
+                if key in changed:
+                    backup_fields[key] = container_tools.read(mediafile.file, key, tool_path)
+                    container_edits[key] = record[key] if restore is not None else mediafile.metadata['tags'][key]
             expected = ET.fromstring(xml)
             fd, path = tempfile.mkstemp(suffix='.xml')
             try:
                 with os.fdopen(fd, 'wb') as stream:
                     stream.write(xml)
-                args = ['--tags', 'global:' + (path if expected.find('Tag') is not None else '')]
+                global_tags = ['--tags', 'global:' + (path if expected.find('Tag') is not None else '')]
+                args = []
                 if title != old_title:
                     args.extend(['--edit', 'info'])
                     args.extend(['--delete', 'title'] if title is None else ['--set', f'title={title}'])
                 with tempfile.TemporaryDirectory() as folder:
                     for role, desired in images.items():
                         args.extend(attachment_args(folder, originals[role], desired, role))
+                    for key, value in container_edits.items():
+                        args.extend(container_tools.save_args(key, backup_fields[key], value, folder))
+                    if not container_edits or not args or tag_values(expected) != tag_values(mediafile.source_xml):
+                        args = global_tags + args
                     if not recovering:
                         backup = store.create(mediafile.version, uid, old_title,
-                                              ET.tostring(mediafile.source_xml, encoding='unicode'), artwork_backup)
+                                              ET.tostring(mediafile.source_xml, encoding='unicode'), backup_fields)
                     if file_version(mediafile.file) != mediafile.version:
                         return False, 'File changed on disk. Reopen it before saving.'
                     ok, output = self.run_mkvpropedit(mediafile, args)
@@ -3077,6 +3204,14 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
                 failure = 'Could not verify the segment identity or title.'
             elif any(actual.disk_cover(role) != desired for role, desired in images.items()):
                 failure = 'Could not verify the saved artwork.'
+            if not failure:
+                for key, value in container_edits.items():
+                    try:
+                        result = container_tools.read(mediafile.file, key, tool_path)
+                        if not container_tools.verified(key, value, result):
+                            failure = f'Could not verify saved {key}.'
+                    except (OSError, ValueError) as error:
+                        failure = f'Could not verify saved {key}. {error}'
             if actual.version != written or written != file_version(mediafile.file):
                 return False, "File changed during verification. Reopen it before saving."
             if failure:
@@ -3169,7 +3304,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
     def confirm_restore(self, file, path):
         if QMessageBox.question(self, 'Restore backup',
-                                f"Restore tags, segment title and any backed-up artwork in {file.file} from {path.stem}?",
+                                f"Restore tags, segment title and any backed-up tracks, chapters and artwork in {file.file} from {path.stem}?",
                                 QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel) == QMessageBox.Yes:
             if self.save_files([file], restore=path):
                 self.update_metadata_display(file.metadata)
@@ -3243,6 +3378,49 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
     #
     def is_loading(self):
         return self.load_cancel is not None
+
+    def rename_files(self):
+        files = self.selected_media_files()
+        if not files or self.is_loading() or self.is_looking_up():
+            self.statusbar.showMessage('Finish loading and select files to rename.', 5000)
+            return
+        dialog = file_tools.Rename(self, files, app_settings())
+        if dialog.exec_() == QDialog.Accepted:
+            completed = 0
+            for file, path in dialog.plan:
+                try:
+                    file_tools.rename(file, path, app_settings().fileName(), file_version)
+                except (OSError, ValueError) as error:
+                    QMessageBox.warning(self, 'Rename stopped', f'{file.file}\n{error}')
+                    break
+                finally:
+                    self.media_file_changed(file)
+                completed += 1
+            current = self.current_media_file()
+            if current:
+                self.update_metadata_display(current.metadata)
+            self.statusbar.showMessage(f'Renamed {completed} of {len(dialog.plan)} files.', 8000)
+        dialog.deleteLater()
+
+    def populate_folders(self):
+        menu = self.recent_folders
+        menu.clear()
+        folders = app_settings().value('library/folders', [], type=list)
+        if not folders:
+            menu.addAction('No recent folders').setEnabled(False)
+            return
+        for folder in folders:
+            item = menu.addAction(folder.replace('&', '&&'))
+            item.triggered.connect(lambda checked, path=folder: self.open_files([path]))
+        menu.addSeparator()
+        menu.addAction('Clear Recent Folders', lambda: app_settings().remove('library/folders'))
+
+    def reopen_library(self):
+        paths = file_tools.previous_files(app_settings(), {f.file for f in self.model.mediafiles})
+        if paths:
+            self.open_files(paths)
+        else:
+            self.statusbar.showMessage('No previous files to reopen.', 5000)
 
     def open_files(self, files):
         """
@@ -3422,6 +3600,8 @@ if __name__ == '__main__':
     paths = [path for path in args.files if os.path.abspath(path) not in recovered]
     if paths:
         win.open_files(paths)
+    elif not args.files and app_settings().value('library/restore', False, type=bool):
+        win.reopen_library()
 
     sys.exit(app.exec())
 

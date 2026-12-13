@@ -191,9 +191,15 @@ class BackupsDialog(W.QDialog):
             record = self.store.read(self.path, self.file.version, self.uid, full=True)
             root = self.parse(record['xml'])
             text = f"Segment title: {record['title'] or ''}\n" + formatted(root)
-            self.preview.setPlainText(text)
+            sections = []
+            if 'tracks' in record:
+                sections.append('Tracks\n' + '\n'.join(str(track) for track in record['tracks']))
+            if 'chapters' in record:
+                sections.append('Chapters\n' + (record['chapters'] or '(none)'))
+            self.preview.setPlainText('\n'.join([text, *sections]))
             diff = unified_diff(self.current.splitlines(True), text.splitlines(True), 'Disk', 'Backup')
-            self.diff.setPlainText(''.join(diff) or 'Identical global tags and segment title.')
+            self.diff.setPlainText((''.join(diff) or 'Identical global tags and segment title.') +
+                                   ('\nSee Backup for saved tracks or chapters.' if sections else ''))
             for role, label in ROLES.items():
                 if role in record:
                     cover = Cover.from_record(record[role], role)
