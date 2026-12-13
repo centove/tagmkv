@@ -244,16 +244,116 @@ class Tracks(W.QDialog):
         super().accept()
 
 
+SECOND = 1_000_000_000
+
+
+def chapter_duration(info):
+    videos = [track['properties'] for track in info['tracks']
+              if track['type'] == 'video' and track['properties'].get('enabled_track', True)]
+    if not videos:
+        raise ValueError('Auto Chapters requires an enabled video track.')
+    video = next((v for v in videos if v.get('default_track')), videos[0])
+    for key in ('tag_duration', 'tag_duration_eng'):
+        try:
+            h, m, s, ns = map(int, re.split('[:.]', timestamp(video.get(key))))
+        except (TypeError, ValueError):
+            continue
+        duration = (3600 * h + 60 * m + s) * SECOND + ns
+        if duration:
+            return duration, 'Main video'
+    duration = info['container']['properties'].get('duration')
+    if type(duration) is not int or duration <= 0:
+        raise ValueError('No usable video or container duration was found.')
+    return duration, 'Container estimate (video duration unavailable)'
+
+
+def chapter_time(ns):
+    seconds, fraction = divmod(ns, SECOND)
+    hours, rest = divmod(seconds, 3600)
+    minutes, seconds = divmod(rest, 60)
+    return f'{hours:02d}:{minutes:02d}:{seconds:02d}.{fraction:09d}'
+
+
+def evenly_spaced_chapters(duration, count):
+    root = ET.Element('Chapters')
+    edition = ET.SubElement(root, 'EditionEntry')
+    add_uid(edition, 'EditionUID')
+    for i in range(count):
+        atom = ET.SubElement(edition, 'ChapterAtom')
+        add_uid(atom, 'ChapterUID')
+        ET.SubElement(atom, 'ChapterTimeStart').text = chapter_time(duration * i // count)
+        ET.SubElement(atom, 'ChapterTimeEnd').text = chapter_time(duration * (i + 1) // count)
+        display = ET.SubElement(atom, 'ChapterDisplay')
+        ET.SubElement(display, 'ChapterString').text = f'Chapter {i + 1:02d}'
+        ET.SubElement(display, 'ChapterLanguage').text = 'eng'
+    return root
+
+
+class AutoChapters(W.QDialog):
+    def __init__(self, parent, duration, source, existing):
+        super().__init__(parent)
+        self.setWindowTitle('Auto Chapters')
+        self.duration = duration
+        layout = W.QFormLayout(self)
+        layout.addRow(W.QLabel(f'{source} · {chapter_time(duration).rstrip("0").rstrip(".")}'))
+        self.minutes = W.QSpinBox()
+        self.minutes.setRange(1, 1440)
+        self.minutes.setSuffix(' min')
+        self.minutes.setValue(5)
+        layout.addRow('&Target length', self.minutes)
+        self.preview = W.QLabel()
+        layout.addRow(self.preview)
+        if existing:
+            layout.addRow(W.QLabel('This replaces all chapters in every edition, including pending edits.'))
+        buttons = W.QDialogButtonBox(W.QDialogButtonBox.Cancel)
+        self.generate = buttons.addButton('Replace all chapters' if existing else 'Generate chapters',
+                                          W.QDialogButtonBox.AcceptRole)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addRow(buttons)
+        self.minutes.valueChanged.connect(self.update_preview)
+        self.update_preview()
+
+    def update_preview(self):
+        target = self.minutes.value() * 60 * SECOND
+        self.count = max(1, (self.duration + target // 2) // target)
+        self.generate.setEnabled(self.count <= 1000)
+        if self.count > 1000:
+            self.preview.setText('Increase the target length to generate at most 1,000 chapters.')
+            return
+        average = chapter_time(self.duration // self.count).rstrip('0').rstrip('.')
+        noun = 'chapter' if self.count == 1 else 'chapters'
+        self.preview.setText(f'{self.count} {noun} · Average length {average}')
+
+
 class Chapters(W.QDialog):
-    def __init__(self, parent, xml):
+    def __init__(self, parent, xml, duration_provider=None):
         super().__init__(parent)
         self.table, buttons = table_dialog(self, 'Chapters', ['Start', 'Title', 'Edition', 'End (optional)'])
         for label, operation in [('Add', self.add), ('Remove', self.remove),
                                  ('Import XML…', self.load), ('Export XML…', self.export)]:
             buttons.addButton(label, W.QDialogButtonBox.ActionRole).clicked.connect(operation)
         self.layout().insertWidget(0, W.QLabel('Times use HH:MM:SS. Edit the first title in each chapter. Save writes the changes.'))
+        self.duration_provider = duration_provider
+        if duration_provider:
+            auto = W.QPushButton('Auto Chapters…')
+            auto.clicked.connect(self.auto_chapters)
+            self.layout().insertWidget(1, auto, 0, Qt.AlignLeft)
         self.root = parse_chapters(xml)
         self.refresh()
+
+    def auto_chapters(self):
+        try:
+            duration, source = self.duration_provider()
+        except (OSError, ValueError) as error:
+            W.QMessageBox.warning(self, 'Cannot generate chapters', str(error))
+            return
+        dialog = AutoChapters(self, duration, source, len(self.root))
+        if dialog.exec_() == W.QDialog.Accepted:
+            self.root = evenly_spaced_chapters(duration, dialog.count)
+            self.refresh()
+            self.table.setCurrentCell(0, 1)
+        dialog.deleteLater()
 
     def refresh(self):
         self.table.setRowCount(0)

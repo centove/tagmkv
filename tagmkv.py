@@ -2982,8 +2982,15 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             return
         try:
             file.load_container(key)
-            editor = container_tools.Tracks if key == 'tracks' else container_tools.Chapters
-            dialog = editor(self, file.metadata['tags'][key])
+            if key == 'tracks':
+                dialog = container_tools.Tracks(self, file.metadata['tags'][key])
+            else:
+                def duration():
+                    file.load_container('chapters')  # Recheck the file version before probing.
+                    info = container_tools.identify(tool_path('mkvmerge'), file.file)
+                    return container_tools.chapter_duration(info)
+
+                dialog = container_tools.Chapters(self, file.metadata['tags'][key], duration)
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, 'Cannot read ' + key, str(error))
             return
